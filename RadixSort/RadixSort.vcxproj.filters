@@ -15,21 +15,21 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="main.cpp">
+    <ClCompile Include="src\benchmark.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="benchmark.cpp">
+    <ClCompile Include="src\main.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="generators.hpp">
+    <ClInclude Include="include\benchmark.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="radix_sort.hpp">
+    <ClInclude Include="include\generators.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="benchmark.hpp">
+    <ClInclude Include="include\radix_sort.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
