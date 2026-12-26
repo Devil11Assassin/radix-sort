@@ -1,14 +1,14 @@
-#include "test.hpp"
+#include "tests.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <compare>
 #include <concepts>
-#include <cstddef>
 #include <cstdint>
 #include <execution>
 #include <format>
+#include <functional>
 #include <iostream>
 #include <locale>
 #include <string>
@@ -19,7 +19,6 @@
 
 #include "doctest.h"
 
-#include "generators.hpp"
 #include "radix_sort.hpp"
 
 // ===================
@@ -106,33 +105,33 @@ namespace
             }
             case SizeConfig::SMALL:
             {
-                return GENERATE(static_cast<std::size_t>(0), 1, 10, 100, 1'000, 10'000,
+                return GENERATE(std::size_t{ 0 }, 1, 10, 100, 1'000, 10'000,
                     100'000, 1'000'000);
             }
             case SizeConfig::LARGE:
             {
                 if constexpr (std::same_as<T, Employee>)
-                    return GENERATE(static_cast<std::size_t>(10'000'000));
+                    return GENERATE(std::size_t{ 10'000'000 });
                 else if constexpr (std::same_as<T, std::string>)
-                    return GENERATE(static_cast<std::size_t>(10'000'000), 50'000'000);
+                    return GENERATE(std::size_t{ 10'000'000 }, 50'000'000);
                 else
-                    return GENERATE(static_cast<std::size_t>(10'000'000), 100'000'000);
+                    return GENERATE(std::size_t{ 10'000'000 }, 100'000'000);
             }
             default:
             {
                 if constexpr (std::same_as<T, Employee>)
                 {
-                    return GENERATE(static_cast<std::size_t>(0), 1, 10, 100, 1'000, 10'000,
+                    return GENERATE(std::size_t{ 0 }, 1, 10, 100, 1'000, 10'000,
                         100'000, 1'000'000, 10'000'000);
                 }
                 else if constexpr (std::same_as<T, std::string>)
                 {
-                    return GENERATE(static_cast<std::size_t>(0), 1, 10, 100, 1'000, 10'000,
+                    return GENERATE(std::size_t{ 0 }, 1, 10, 100, 1'000, 10'000,
                         100'000, 1'000'000, 10'000'000, 50'000'000);
                 }
                 else
                 {
-                    return GENERATE(static_cast<std::size_t>(0), 1, 10, 100, 1'000, 10'000,
+                    return GENERATE(std::size_t{ 0 }, 1, 10, 100, 1'000, 10'000,
                         100'000, 1'000'000, 10'000'000, 100'000'000);
                 }
             }

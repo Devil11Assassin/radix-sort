@@ -1,4 +1,6 @@
 #pragma once
+#include <cstddef>
+
 #include "generators.hpp"
 
 namespace test_params
