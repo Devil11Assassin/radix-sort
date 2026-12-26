@@ -6,6 +6,7 @@
 #include <format>
 #include <iostream>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "generators.hpp"
@@ -235,61 +236,58 @@ namespace
 // -----Arg Parser-----
 // ====================
 
-namespace arg_parser
+bool arg_parser::parse(int argc, char* argv[])
 {
-	bool parse(int argc, char* argv[])
-	{
-		printIntro();
+	printIntro();
 
-		for (std::size_t i = 1; i < static_cast<std::size_t>(argc); i++)
+	for (std::size_t i = 1; i < static_cast<std::size_t>(argc); i++)
+	{
+		switch (getArgType(argv[i]))
 		{
-			switch (getArgType(argv[i]))
+			case ArgType::MEOW:
 			{
-				case ArgType::MEOW:
-				{
-					printArgs();
+				printArgs();
+				return false;
+			}
+			case ArgType::SEQ:
+			{
+				test_params::parConfig = test_params::ParConfig::SEQ;
+				break;
+			}
+			case ArgType::PAR:
+			{
+				test_params::parConfig = test_params::ParConfig::PAR;
+				break;
+			}
+			case ArgType::SIZE:
+			{
+				if (!parseSize(argc, argv, i))
 					return false;
-				}
-				case ArgType::SEQ:
-				{
-					test_params::parConfig = test_params::ParConfig::SEQ;
-					break;
-				}
-				case ArgType::PAR:
-				{
-					test_params::parConfig = test_params::ParConfig::PAR;
-					break;
-				}
-				case ArgType::SIZE:
-				{
-					if (!parseSize(argc, argv, i))
-						return false;
-					break;
-				}
-				case ArgType::SMALL:
-				{
-					test_params::sizeConfig = test_params::SizeConfig::SMALL;
-					break;
-				}
-				case ArgType::LARGE:
-				{
-					test_params::sizeConfig = test_params::SizeConfig::LARGE;
-					break;
-				}
-				case ArgType::SHAPE:
-				{
-					if (!parseShape(argc, argv, i))
-						return false;
-					break;
-				}
-				case ArgType::VERBOSE:
-				{
-					test_params::loggingEnabled = true;
-					break;
-				}
+				break;
+			}
+			case ArgType::SMALL:
+			{
+				test_params::sizeConfig = test_params::SizeConfig::SMALL;
+				break;
+			}
+			case ArgType::LARGE:
+			{
+				test_params::sizeConfig = test_params::SizeConfig::LARGE;
+				break;
+			}
+			case ArgType::SHAPE:
+			{
+				if (!parseShape(argc, argv, i))
+					return false;
+				break;
+			}
+			case ArgType::VERBOSE:
+			{
+				test_params::loggingEnabled = true;
+				break;
 			}
 		}
-
-		return true;
 	}
+
+	return true;
 }
