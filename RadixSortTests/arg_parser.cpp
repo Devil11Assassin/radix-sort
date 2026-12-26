@@ -9,7 +9,7 @@
 #include <string_view>
 
 #include "generators.hpp"
-#include "test.hpp"
+#include "tests.hpp"
 
 // ========================
 // -----Colored Prints-----

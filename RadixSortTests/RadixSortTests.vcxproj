@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -129,13 +129,13 @@
   <ItemGroup>
     <ClInclude Include="arg_parser.hpp" />
     <ClInclude Include="doctest.h" />
-    <ClInclude Include="test.hpp" />
+    <ClInclude Include="tests.hpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="arg_parser.cpp" />
     <ClCompile Include="doctest.cpp" />
     <ClCompile Include="main.cpp" />
-    <ClCompile Include="test.cpp" />
+    <ClCompile Include="tests.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\RadixSort\RadixSort.vcxproj">
