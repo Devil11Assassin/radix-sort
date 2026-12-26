@@ -130,6 +130,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="nanobench.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\RadixSort\RadixSort.vcxproj">
