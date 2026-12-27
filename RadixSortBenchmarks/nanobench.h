@@ -32,7 +32,7 @@
 
 // see https://semver.org/
 #define ANKERL_NANOBENCH_VERSION_MAJOR 4 // incompatible API changes
-#define ANKERL_NANOBENCH_VERSION_MINOR 6 // backwards-compatible changes
+#define ANKERL_NANOBENCH_VERSION_MINOR 7 // backwards-compatible changes
 #define ANKERL_NANOBENCH_VERSION_PATCH 0 // backwards-compatible bug fixes
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -44,6 +44,7 @@
 #include <cstring>       // memcpy
 #include <iosfwd>        // for std::ostream* custom output target in Config
 #include <string>        // all names
+#include <type_traits>   // enable_if, is_scalar
 #include <unordered_map> // holds context information of results
 #include <vector>        // holds all results
 
@@ -58,9 +59,6 @@
 #else
 #    define ANKERL_NANOBENCH_PRIVATE_CXX() __cplusplus
 #endif
-#define ANKERL_NANOBENCH_PRIVATE_CXX98() 199711L
-#define ANKERL_NANOBENCH_PRIVATE_CXX11() 201103L
-#define ANKERL_NANOBENCH_PRIVATE_CXX14() 201402L
 #define ANKERL_NANOBENCH_PRIVATE_CXX17() 201703L
 
 #if ANKERL_NANOBENCH(CXX) >= ANKERL_NANOBENCH(CXX17)
@@ -82,6 +80,47 @@
 #else
 #    define ANKERL_NANOBENCH_PRIVATE_IGNORE_PADDED_PUSH()
 #    define ANKERL_NANOBENCH_PRIVATE_IGNORE_PADDED_POP()
+#endif
+
+// Marks a function whose result refers into *this (after the parameter list) or into a parameter
+// (after that parameter's name), so clang can warn when the result outlives what it refers to:
+// `std::string const& n = Bench().name();` dangles. clang 23's -Weverything also asks for it.
+#if defined(__clang__) && defined(__has_cpp_attribute)
+#    if __has_cpp_attribute(clang::lifetimebound)
+#        define ANKERL_NANOBENCH_PRIVATE_LIFETIMEBOUND() [[clang::lifetimebound]]
+#    endif
+#endif
+#if !defined(ANKERL_NANOBENCH_PRIVATE_LIFETIMEBOUND)
+#    define ANKERL_NANOBENCH_PRIVATE_LIFETIMEBOUND()
+#endif
+
+// The rest of clang 23's lifetime analysis is wrong about this header in two ways, so it is switched off
+// here rather than in every consumer's -Weverything build:
+//   -Wlifetime-safety-invalidation  reports an out-parameter as used after invalidation whenever it is
+//                                   written twice - `reason = parse(...); if (reason.empty())`, or a
+//                                   second push_back onto `errors`
+//   -Wlifetime-safety-intra-tu-constructor-suggestions  asks for lifetimebound on SetupRunner's
+//                                   by-value setup lambda, which is copied in; marked, it would warn
+//                                   on `auto runner = bench.setup(f);` for nothing
+// Only the second is narrowed to where it fires, because everywhere else its suggestions are right.
+// Each is tested on its own, since a clang could ship one without the other.
+#if defined(__clang__) && defined(__has_warning)
+#    if __has_warning("-Wlifetime-safety-invalidation")
+#        define ANKERL_NANOBENCH_PRIVATE_HAS_LIFETIME_INVALIDATION() 1
+#    endif
+#    if __has_warning("-Wlifetime-safety-intra-tu-constructor-suggestions")
+#        define ANKERL_NANOBENCH_PRIVATE_HAS_LIFETIME_CTOR_SUGGESTIONS() 1
+#    endif
+#endif
+#if !defined(ANKERL_NANOBENCH_PRIVATE_HAS_LIFETIME_INVALIDATION)
+#    define ANKERL_NANOBENCH_PRIVATE_HAS_LIFETIME_INVALIDATION() 0
+#endif
+#if !defined(ANKERL_NANOBENCH_PRIVATE_HAS_LIFETIME_CTOR_SUGGESTIONS)
+#    define ANKERL_NANOBENCH_PRIVATE_HAS_LIFETIME_CTOR_SUGGESTIONS() 0
+#endif
+#if ANKERL_NANOBENCH(HAS_LIFETIME_INVALIDATION)
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wlifetime-safety-invalidation"
 #endif
 
 #if defined(__GNUC__)
@@ -290,6 +329,9 @@ ErasedOp eraseOp(Op&& op) {
  *      This measurement is a bit hard to interpret, but it is very robust against outliers. E.g. a value of 5% means that half of the
  *      measurements deviate less than 5% from the median, and the other deviate more than 5% from the median.
  *
+ *    * `{{medianAbsolutePercentErrorOrNull(<name>)}}` writes the same value as `{{medianAbsolutePercentError(<name>)}}`
+ *      when finite and `null` otherwise.
+ *
  *    * `{{sum(<name>)}}` Sum of all the measurements. E.g. `{{sum(iterations)}}` will give you the total number of iterations
 *        measured in this benchmark.
  *
@@ -383,6 +425,27 @@ void render(std::string const& mustacheTemplate, Bench const& bench, std::ostrea
 void render(char const* mustacheTemplate, std::vector<Result> const& results, std::ostream& out);
 void render(std::string const& mustacheTemplate, std::vector<Result> const& results, std::ostream& out);
 
+/**
+ * @brief Same, for the outcome of a Bench::compare().
+ *
+   @verbatim embed:rst
+   The section is ``{{#alternative}}``, one iteration per alternative with the baseline first, and
+   inside it the ratio tags ``{{relative}}``, ``{{relativeLow}}``, ``{{relativeHigh}}``,
+   ``{{tiedRounds}}`` and ``{{significant}}`` are available on top of everything a result tag
+   already offers, so ``{{median(elapsed)}}`` and ``{{title}}`` work as they do elsewhere.
+   For JSON, ``{{relativeHighOrNull}}`` writes the upper bound when finite and ``null`` otherwise.
+   ``{{rounds}}`` and ``{{comparisons}}`` describe the experiment and can be used anywhere.
+
+   Without this a comparison could only be read by a human out of the printed table:
+   :cpp:func:`templates::csv() <ankerl::nanobench::templates::csv()>` and its neighbours take a
+   :cpp:class:`Bench <ankerl::nanobench::Bench>` or a vector of
+   :cpp:class:`Result <ankerl::nanobench::Result>`, neither of which carries a ratio or its
+   interval. See :ref:`tutorial-template-compare-csv`.
+   @endverbatim
+ */
+void render(char const* mustacheTemplate, CompareResult const& cmp, std::ostream& out);
+void render(std::string const& mustacheTemplate, CompareResult const& cmp, std::ostream& out);
+
 // Contains mustache-like templates
 namespace templates {
 
@@ -396,6 +459,18 @@ namespace templates {
   @endverbatim
  */
 char const* csv() noexcept;
+
+/*!
+  @brief CSV data for a paired comparison, one row per alternative.
+
+  Carries the ratio and the bounds of its confidence interval, which is what separates a comparison
+  from a set of independent runs. Meant for ``render(templates::compareCsv(), cmp, out)``.
+
+  @verbatim embed:rst
+  See the tutorial at :ref:`tutorial-template-compare-csv` for an example.
+  @endverbatim
+ */
+char const* compareCsv() noexcept;
 
 /*!
   @brief HTML output that uses plotly to generate an interactive boxplot chart. See the tutorial for an example output.
@@ -432,10 +507,6 @@ char const* json() noexcept;
 
 namespace detail {
 
-template <typename T>
-struct PerfCountSet;
-
-class IterationLogic;
 class PerformanceCounters;
 
 #if ANKERL_NANOBENCH(PERF_COUNTERS)
@@ -490,6 +561,9 @@ struct Config {
     // stays the table nanobench has always printed.
     uint32_t mHiddenColumns{};                  // NOLINT(misc-non-private-member-variables-in-classes)
     std::vector<std::string> mContextColumns{}; // NOLINT(misc-non-private-member-variables-in-classes)
+    // 0 disables: compare() then runs exactly mNumEpochs rounds, as it always has.
+    double mTargetIntervalWidth{0.0}; // NOLINT(misc-non-private-member-variables-in-classes)
+    size_t mMaxEpochs{1000};          // NOLINT(misc-non-private-member-variables-in-classes)
 
     Config();
     ~Config();
@@ -531,7 +605,7 @@ public:
     // all values are scaled by iters (except iters...)
     void add(Clock::duration totalElapsed, uint64_t iters, detail::PerformanceCounters const& pc);
 
-    ANKERL_NANOBENCH(NODISCARD) Config const& config() const noexcept;
+    ANKERL_NANOBENCH(NODISCARD) Config const& config() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     ANKERL_NANOBENCH(NODISCARD) double median(Measure m) const;
     ANKERL_NANOBENCH(NODISCARD) double medianAbsolutePercentError(Measure m) const;
@@ -540,8 +614,8 @@ public:
     ANKERL_NANOBENCH(NODISCARD) double sumProduct(Measure m1, Measure m2) const noexcept;
     ANKERL_NANOBENCH(NODISCARD) double minimum(Measure m) const noexcept;
     ANKERL_NANOBENCH(NODISCARD) double maximum(Measure m) const noexcept;
-    ANKERL_NANOBENCH(NODISCARD) std::string const& context(char const* variableName) const;
-    ANKERL_NANOBENCH(NODISCARD) std::string const& context(std::string const& variableName) const;
+    ANKERL_NANOBENCH(NODISCARD) std::string const& context(char const* variableName) const ANKERL_NANOBENCH(LIFETIMEBOUND);
+    ANKERL_NANOBENCH(NODISCARD) std::string const& context(std::string const& variableName) const ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     ANKERL_NANOBENCH(NODISCARD) bool has(Measure m) const noexcept;
     ANKERL_NANOBENCH(NODISCARD) double get(size_t idx, Measure m) const;
@@ -552,6 +626,11 @@ public:
     static Measure fromString(std::string const& str);
 
 private:
+    // The per-epoch values of one measure. Every accessor above goes through this, so how the
+    // measures are stored - including the extra slot the constructor explains - is written down once
+    // rather than asserted at a dozen call sites.
+    ANKERL_NANOBENCH(NODISCARD) std::vector<double> const& measurements(Measure m) const ANKERL_NANOBENCH(LIFETIMEBOUND);
+
     Config mConfig{};
     std::vector<std::vector<double>> mNameToMeasurements{};
 };
@@ -579,6 +658,7 @@ ANKERL_NANOBENCH(IGNORE_PADDED_PUSH)
 class CompareResult {
 public:
     /// One alternative: its measurements, and how it compares to the baseline.
+    /// If too few pairs have positive timings for a confidence interval, the ratio bounds are zero and infinity.
     ANKERL_NANOBENCH(IGNORE_PADDED_PUSH)
     struct Entry {
         // noexcept because it only moves, and both std::string's and Result's move constructors are:
@@ -601,7 +681,7 @@ public:
     ANKERL_NANOBENCH(NODISCARD) size_t size() const noexcept;
 
     /// Entry 0 is the baseline.
-    ANKERL_NANOBENCH(NODISCARD) Entry const& operator[](size_t idx) const;
+    ANKERL_NANOBENCH(NODISCARD) Entry const& operator[](size_t idx) const ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /// Number of paired rounds each alternative was measured over.
     ANKERL_NANOBENCH(NODISCARD) size_t rounds() const noexcept;
@@ -636,7 +716,7 @@ ANKERL_NANOBENCH(IGNORE_PADDED_POP)
 
 /// Writes the comparison as a markdown table, in the same shape as an ordinary benchmark table, with
 /// a summary line under it.
-std::ostream& operator<<(std::ostream& os, CompareResult const& compareResult);
+std::ostream& operator<<(std::ostream& os ANKERL_NANOBENCH(LIFETIMEBOUND), CompareResult const& compareResult);
 
 /**
  * An extremely fast random generator. Currently, this implements *RomuDuoJr*, developed by Mark Overton. Source:
@@ -725,8 +805,6 @@ public:
      */
     inline uint64_t operator()() noexcept;
 
-    // This is slightly biased. See
-
     /**
      * Generates a random number between 0 and range (excluding range).
      *
@@ -742,9 +820,6 @@ public:
      * @return uint32_t Generated random values in range [0, range(.
      */
     inline uint32_t bounded(uint32_t range) noexcept;
-
-    // random double in range [0, 1(
-    // see http://prng.di.unimi.it/
 
     /**
      * Provides a random uniform double value between 0 and 1. This uses the method described in [Generating uniform doubles in the
@@ -850,18 +925,18 @@ public:
      */
     template <typename Op>
     ANKERL_NANOBENCH(NOINLINE)
-    Bench& run(char const* benchmarkName, Op&& op);
+    Bench& run(char const* benchmarkName, Op&& op) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     template <typename Op>
     ANKERL_NANOBENCH(NOINLINE)
-    Bench& run(std::string const& benchmarkName, Op&& op);
+    Bench& run(std::string const& benchmarkName, Op&& op) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
 #if ANKERL_NANOBENCH(HAS_STRING_VIEW)
     /// Same as run(char const* benchmarkName, Op op), for a std::string_view name. Only available
     /// when compiling as C++17 or newer.
     template <typename Op>
     ANKERL_NANOBENCH(NOINLINE)
-    Bench& run(std::string_view benchmarkName, Op&& op);
+    Bench& run(std::string_view benchmarkName, Op&& op) ANKERL_NANOBENCH(LIFETIMEBOUND);
 #endif
 
     /**
@@ -870,7 +945,7 @@ public:
      */
     template <typename Op>
     ANKERL_NANOBENCH(NOINLINE)
-    Bench& run(Op&& op);
+    Bench& run(Op&& op) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /**
      * @brief Compares alternatives against each other, paired and interleaved.
@@ -900,12 +975,15 @@ public:
      #. Calibrates an iteration count once, up front, and uses the **same** count for every
         alternative for the whole run. An epoch's fixed overhead is divided by that count, so two
         different counts would amortize it differently and bias the ratio - 1.2% on 200us epochs, and
-        no amount of pairing removes it.
+        no amount of pairing removes it. The shared count is the slowest alternative's, raised where
+        that would leave the fastest one's epoch too short for the clock to resolve, and capped so
+        the slowest one still fits in maxEpochTime().
      #. Runs one epoch of each per round, interleaved, so drift is common to the round.
-     #. Orders each block of N rounds as a randomly chosen cyclic Latin square, so every alternative
-        occupies every position exactly once per block and their mean positions are equal - which is
-        what cancels a drift that is linear over the block. For two alternatives this is exactly
-        ABBA/BAAB.
+     #. Orders the rounds as a randomly chosen cyclic Latin square, so every alternative occupies
+        every position equally often. For two alternatives a block is two rounds, ABBA or BAAB. For
+        more, the square is followed by its mirror image, so a block is 2N rounds and each position
+        difference to the baseline comes with its negation - otherwise the median would not cancel a
+        position effect even though the mean does.
      #. Reduces each round to ``ln(t_baseline) - ln(t_alternative)``, dropping rounds where either
         side measured zero.
      #. Reports the median of those as the ratio, with a sign-test interval around it, widened to
@@ -913,10 +991,9 @@ public:
 
      .. note::
 
-        Use more rounds than the default 11. An epoch is about a millisecond, so ``epochs(52)`` costs
-        a tenth of a second per alternative and buys an interval narrow enough to act on. The count is
-        rounded up to a whole number of blocks, and raised if it is too small to support an interval
-        at all.
+        Use more rounds than the default 11. With two alternatives and millisecond epochs,
+        ``epochs(52)`` costs about a tenth of a second. The count is rounded up to a whole number of
+        blocks and raised if it is too small to support an interval.
 
      .. warning::
 
@@ -940,22 +1017,22 @@ public:
      *
      * @param benchmarkTitle The title of the benchmark.
      */
-    Bench& title(char const* benchmarkTitle);
-    Bench& title(std::string const& benchmarkTitle);
+    Bench& title(char const* benchmarkTitle) ANKERL_NANOBENCH(LIFETIMEBOUND);
+    Bench& title(std::string const& benchmarkTitle) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /**
      * @brief Gets the title of the benchmark
      */
-    ANKERL_NANOBENCH(NODISCARD) std::string const& title() const noexcept;
+    ANKERL_NANOBENCH(NODISCARD) std::string const& title() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /// Name of the benchmark, will be shown in the table row.
-    Bench& name(char const* benchmarkName);
-    Bench& name(std::string const& benchmarkName);
+    Bench& name(char const* benchmarkName) ANKERL_NANOBENCH(LIFETIMEBOUND);
+    Bench& name(std::string const& benchmarkName) ANKERL_NANOBENCH(LIFETIMEBOUND);
 #if ANKERL_NANOBENCH(HAS_STRING_VIEW)
     /// Only available when compiling as C++17 or newer. @see name()
-    Bench& name(std::string_view benchmarkName);
+    Bench& name(std::string_view benchmarkName) ANKERL_NANOBENCH(LIFETIMEBOUND);
 #endif
-    ANKERL_NANOBENCH(NODISCARD) std::string const& name() const noexcept;
+    ANKERL_NANOBENCH(NODISCARD) std::string const& name() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /**
      * @brief Set context information.
@@ -969,8 +1046,8 @@ public:
      * @param variableName The name of the context variable.
      * @param variableValue The value of the context variable.
      */
-    Bench& context(char const* variableName, char const* variableValue);
-    Bench& context(std::string const& variableName, std::string const& variableValue);
+    Bench& context(char const* variableName, char const* variableValue) ANKERL_NANOBENCH(LIFETIMEBOUND);
+    Bench& context(std::string const& variableName, std::string const& variableValue) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /**
      * @brief Reset context information.
@@ -980,7 +1057,7 @@ public:
      *
      * @see context
      */
-    Bench& clearContext();
+    Bench& clearContext() ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /**
      * @brief Sets the batch size.
@@ -992,7 +1069,7 @@ public:
      * @param b batch size
      */
     template <typename T>
-    Bench& batch(T b) noexcept;
+    Bench& batch(T b) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) double batch() const noexcept;
 
     /**
@@ -1003,9 +1080,9 @@ public:
      *
      * @param unit The unit name.
      */
-    Bench& unit(char const* unit);
-    Bench& unit(std::string const& unit);
-    ANKERL_NANOBENCH(NODISCARD) std::string const& unit() const noexcept;
+    Bench& unit(char const* unit) ANKERL_NANOBENCH(LIFETIMEBOUND);
+    Bench& unit(std::string const& unit) ANKERL_NANOBENCH(LIFETIMEBOUND);
+    ANKERL_NANOBENCH(NODISCARD) std::string const& unit() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /**
      * @brief Sets the time unit to be used for the default output.
@@ -1016,9 +1093,9 @@ public:
      * @param tu Time unit to display the results in, default is 1ns.
      * @param tuName Name for the time unit, default is "ns"
      */
-    Bench& timeUnit(std::chrono::duration<double> const& tu, std::string const& tuName);
-    ANKERL_NANOBENCH(NODISCARD) std::string const& timeUnitName() const noexcept;
-    ANKERL_NANOBENCH(NODISCARD) std::chrono::duration<double> const& timeUnit() const noexcept;
+    Bench& timeUnit(std::chrono::duration<double> const& tu, std::string const& tuName) ANKERL_NANOBENCH(LIFETIMEBOUND);
+    ANKERL_NANOBENCH(NODISCARD) std::string const& timeUnitName() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
+    ANKERL_NANOBENCH(NODISCARD) std::chrono::duration<double> const& timeUnit() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /**
      * @brief Set the output stream where the resulting markdown table will be printed to.
@@ -1027,7 +1104,7 @@ public:
      *
      * @param outstream Pointer to output stream, can be `nullptr`.
      */
-    Bench& output(std::ostream* outstream) noexcept;
+    Bench& output(std::ostream* outstream) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) std::ostream* output() const noexcept;
 
     /**
@@ -1050,7 +1127,7 @@ public:
      *
      * @param multiple Target number of times of clock resolution. Usually 1000 is a good compromise between runtime and accuracy.
      */
-    Bench& clockResolutionMultiple(size_t multiple) noexcept;
+    Bench& clockResolutionMultiple(size_t multiple) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) size_t clockResolutionMultiple() const noexcept;
 
     /**
@@ -1066,10 +1143,56 @@ public:
      * you might want to increase epochs(). If you are more interested in *mean* runtime, you might want to increase
      * minEpochIterations() instead.
      *
-     * @param numEpochs Number of epochs.
+     * @param numEpochs Number of epochs. 0 is treated as 1.
      */
-    Bench& epochs(size_t numEpochs) noexcept;
+    Bench& epochs(size_t numEpochs) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) size_t epochs() const noexcept;
+
+    /**
+     * @brief Asks Bench::compare() to keep measuring until the ratio is known this precisely.
+     *
+       @verbatim embed:rst
+       The width is in log space, which for the small widths worth asking for is the width of the
+       interval as a fraction of the ratio: ``0.05`` means the ratio is pinned to about ±2.5%. Zero,
+       the default, disables it and :cpp:func:`epochs() <ankerl::nanobench::Bench::epochs()>` alone
+       decides the count, as before.
+
+       How many rounds a target takes cannot be known in advance -- it depends on how noisy the
+       machine is -- and the default 11 is often far too few: it leaves the interval on a ratio
+       about 25% wide, which cannot tell a 10% difference from nothing. Guessing the number by hand
+       means guessing again on the next machine.
+
+       So compare() runs **two stages**. The first is ``epochs()`` rounds and is used only to see how
+       noisy the measurement is; the second runs as many rounds as that implies, and **the reported
+       result comes from the second stage alone**. Splitting them is what keeps the statistics
+       honest: a rule that watched one growing sample and stopped as soon as it looked tight enough
+       would stop preferentially on the samples that happen to look tight, and the interval would
+       then cover less often than it claims. Here the stopping decision is made from data that is
+       then discarded, so the second stage's interval is exactly as good as its confidence says. The
+       price of that is the pilot, a fixed ``epochs()`` rounds.
+
+       Simulated over 4000 trials against skewed noise, asking for a width of 0.2 at a nominal 95%:
+       two stages cover **96.0%** of the time, and the same rule watching one growing sample covers
+       **92.9%** while using half the rounds. The first is the sign test's usual slight
+       over-coverage from discreteness; the second is the interval quietly meaning less than it
+       says.
+
+       A machine too noisy to reach the target within
+       :cpp:func:`maxEpochs() <ankerl::nanobench::Bench::maxEpochs()>` stops at the last complete
+       block within that limit. The second stage always runs at least as many rounds as the pilot.
+       @endverbatim
+     *
+     * @param width Interval width to aim for, in log space. 0 disables.
+     */
+    Bench& targetIntervalWidth(double width) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
+    ANKERL_NANOBENCH(NODISCARD) double targetIntervalWidth() const noexcept;
+
+    /**
+     * @brief Upper limit on second-stage rounds when targetIntervalWidth() is set. Default 1000.
+     *        Rounded down to a whole block of rounds, with the pilot's round count as the minimum.
+     */
+    Bench& maxEpochs(size_t numEpochs) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
+    ANKERL_NANOBENCH(NODISCARD) size_t maxEpochs() const noexcept;
 
     /**
      * @brief Upper limit for the runtime of each epoch.
@@ -1081,7 +1204,7 @@ public:
      *
      * @param t Maximum target runtime for a single epoch.
      */
-    Bench& maxEpochTime(std::chrono::nanoseconds t) noexcept;
+    Bench& maxEpochTime(std::chrono::nanoseconds t) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) std::chrono::nanoseconds maxEpochTime() const noexcept;
 
     /**
@@ -1094,7 +1217,7 @@ public:
      *
      * @param t Minimum time each epoch should take.
      */
-    Bench& minEpochTime(std::chrono::nanoseconds t) noexcept;
+    Bench& minEpochTime(std::chrono::nanoseconds t) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) std::chrono::nanoseconds minEpochTime() const noexcept;
 
     /**
@@ -1105,18 +1228,18 @@ public:
      *
      * @see minEpochTime, maxEpochTime, minEpochIterations
      *
-     * @param numIters Minimum number of iterations per epoch.
+     * @param numIters Minimum number of iterations per epoch. Zero is raised to one.
      */
-    Bench& minEpochIterations(uint64_t numIters) noexcept;
+    Bench& minEpochIterations(uint64_t numIters) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) uint64_t minEpochIterations() const noexcept;
 
     /**
      * Sets exactly the number of iterations for each epoch. Ignores all other epoch limits. This forces nanobench to use exactly
-     * the given number of iterations for each epoch, not more and not less. Default is 0 (disabled).
+     * the given number of iterations for each epoch, not more and not less. Default is 0: automatic for run(), 1 with setup().
      *
-     * @param numIters Exact number of iterations to use. Set to 0 to disable.
+     * @param numIters Exact number of iterations to use. Set to 0 to use the default for the run.
      */
-    Bench& epochIterations(uint64_t numIters) noexcept;
+    Bench& epochIterations(uint64_t numIters) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) uint64_t epochIterations() const noexcept;
 
     /**
@@ -1128,7 +1251,7 @@ public:
      *
      * @param numWarmupIters Number of warmup iterations.
      */
-    Bench& warmup(uint64_t numWarmupIters) noexcept;
+    Bench& warmup(uint64_t numWarmupIters) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) uint64_t warmup() const noexcept;
 
     /**
@@ -1149,7 +1272,7 @@ public:
      *
      * @param isRelativeEnabled True to enable processing
      */
-    Bench& relative(bool isRelativeEnabled) noexcept;
+    Bench& relative(bool isRelativeEnabled) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) bool relative() const noexcept;
 
     /**
@@ -1160,7 +1283,7 @@ public:
      *
      * @param showPerformanceCounters True to enable, false to disable.
      */
-    Bench& performanceCounters(bool showPerformanceCounters) noexcept;
+    Bench& performanceCounters(bool showPerformanceCounters) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) bool performanceCounters() const noexcept;
 
     /**
@@ -1179,10 +1302,10 @@ public:
      *
      * @param column The column to hide.
      */
-    Bench& hideColumn(Column column) noexcept;
+    Bench& hideColumn(Column column) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /// Shows a column hidden with hideColumn() again. @see hideColumn()
-    Bench& showColumn(Column column) noexcept;
+    Bench& showColumn(Column column) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /// True when @p column is not hidden. A column can still be absent from the table for other
     /// reasons - `relative` without relative(), or the counter columns off Linux. @see hideColumn()
@@ -1203,10 +1326,10 @@ public:
      *
      * @param variableName Name of the context variable to show. @see context()
      */
-    Bench& contextColumn(std::string const& variableName);
+    Bench& contextColumn(std::string const& variableName) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /// Removes all columns added with contextColumn(). @see contextColumn()
-    Bench& clearContextColumns() noexcept;
+    Bench& clearContextColumns() noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /**
      * @brief Retrieves all benchmark results collected by the bench object so far.
@@ -1216,7 +1339,7 @@ public:
      *
      * @return All results collected so far.
      */
-    ANKERL_NANOBENCH(NODISCARD) std::vector<Result> const& results() const noexcept;
+    ANKERL_NANOBENCH(NODISCARD) std::vector<Result> const& results() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /*!
       @verbatim embed:rst
@@ -1226,7 +1349,7 @@ public:
       @endverbatim
      */
     template <typename Arg>
-    Bench& doNotOptimizeAway(Arg&& arg);
+    Bench& doNotOptimizeAway(Arg&& arg) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /*!
       @verbatim embed:rst
@@ -1243,7 +1366,7 @@ public:
       @param n Length of N for the next benchmark run, so it is possible to calculate `bigO`.
      */
     template <typename T>
-    Bench& complexityN(T n) noexcept;
+    Bench& complexityN(T n) noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) double complexityN() const noexcept;
 
     /*!
@@ -1315,11 +1438,11 @@ public:
 
       @endverbatim
      */
-    Bench& render(char const* templateContent, std::ostream& os);
-    Bench& render(std::string const& templateContent, std::ostream& os);
+    Bench& render(char const* templateContent, std::ostream& os) ANKERL_NANOBENCH(LIFETIMEBOUND);
+    Bench& render(std::string const& templateContent, std::ostream& os) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
-    Bench& config(Config const& benchmarkConfig);
-    ANKERL_NANOBENCH(NODISCARD) Config const& config() const noexcept;
+    Bench& config(Config const& benchmarkConfig) ANKERL_NANOBENCH(LIFETIMEBOUND);
+    ANKERL_NANOBENCH(NODISCARD) Config const& config() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     /*!
       @brief Runs `setupOp()` once before each epoch, without measuring it.
@@ -1335,18 +1458,16 @@ public:
       @verbatim embed:rst
       .. important::
 
-         The setup runs **once per epoch, not once per iteration**. An epoch calls ``op()`` many times
-         (see :cpp:func:`epochIterations() <ankerl::nanobench::Bench::epochIterations()>`), and the setup
-         does not run again in between. So this helps when your operation can be repeated as-is and only
-         the *starting* state has to be established - and it does **not** help when every single call
-         mutates the data such that the next call would measure something different.
+         The setup runs **once per epoch**. Each measured epoch defaults to one call to ``op()``.
+         If several calls can share the prepared state, raise
+         :cpp:func:`epochIterations() <ankerl::nanobench::Bench::epochIterations()>` to amortize timing overhead.
 
-         For that second case, set :cpp:func:`epochIterations(1) <ankerl::nanobench::Bench::epochIterations()>`
-         so an epoch is a single call, which makes setup effectively per-iteration - at the cost of much
-         noisier results, since one call is then timed against the clock's resolution. The alternative,
-         and usually the better measurement, is to time the setup separately and subtract it.
+         A single call is timed together with one read of the clock, which costs about one clock
+         resolution - some 20ns on Linux. For fast operations that is a bias that ``err%`` does not show,
+         so such a row is marked as too short for the clock. For fast operations that consume their
+         input, time the setup separately and subtract it from the combined time.
 
-         Timers are deliberately not started and stopped around each iteration: for anything fast that
+         Timers are deliberately not started and stopped inside an epoch: for anything fast that
          costs more than the thing being measured, and the performance counters would have to be
          restarted too.
 
@@ -1361,7 +1482,7 @@ public:
       @param setupOp The setup to run.
      */
     template <typename SetupOp>
-    detail::SetupRunner<SetupOp> setup(SetupOp setupOp);
+    detail::SetupRunner<SetupOp> setup(SetupOp setupOp) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
 private:
     // Collects the `name, op` pack into two flat vectors, once. Everything after this point is
@@ -1395,7 +1516,7 @@ private:
     static void compareEpoch(detail::ErasedOp const& op, uint64_t numIters, Result& result);
 
     template <typename SetupOp, typename Op>
-    Bench& runImpl(SetupOp& setupOp, Op&& op);
+    Bench& runImpl(SetupOp& setupOp, Op&& op, bool hasSetup) ANKERL_NANOBENCH(LIFETIMEBOUND);
 
     template <typename SetupOp>
     friend class detail::SetupRunner;
@@ -1424,8 +1545,7 @@ void doNotOptimizeAway(T const& val);
 
 #else
 
-// These assembly magic is directly from what Google Benchmark is doing. I have previously used what facebook's folly was doing, but
-// this seemed to have compilation problems in some cases. Google Benchmark seemed to be the most well tested anyways.
+// Based on Google Benchmark's compiler barriers.
 // see https://github.com/google/benchmark/blob/v1.7.1/include/benchmark/benchmark.h#L443-L446
 template <typename T>
 void doNotOptimizeAway(T const& val) {
@@ -1433,16 +1553,63 @@ void doNotOptimizeAway(T const& val) {
     asm volatile("" : : "r,m"(val) : "memory");
 }
 
+// A float or double lives in a vector register, and "r" moves it to a general purpose register and back on every
+// call. In a chain of `s = s * a + b; doNotOptimizeAway(s);` that more than doubled the cost: 247 instead of 114
+// cycles for 16 steps with GCC 16 -O2, and 295 with clang 23, on a Ryzen 9 7950X. The dependent multiply and add
+// alone are 96. clang gets "+x" alone, because with "+xm" it goes through memory and needs 127 cycles there.
+// Only where float and double really are in those registers: 32 bit x86 defaults to the x87 stack.
+#    if defined(__SSE2_MATH__)
+#        define ANKERL_NANOBENCH_PRIVATE_FP_IN_REGISTER() 1
+#        if defined(__clang__)
+#            define ANKERL_NANOBENCH_PRIVATE_FP_CONSTRAINT "+x"
+#        else
+#            define ANKERL_NANOBENCH_PRIVATE_FP_CONSTRAINT "+xm"
+#        endif
+#    elif defined(__aarch64__)
+#        define ANKERL_NANOBENCH_PRIVATE_FP_IN_REGISTER() 1
+#        if defined(__clang__)
+#            define ANKERL_NANOBENCH_PRIVATE_FP_CONSTRAINT "+w"
+#        else
+#            define ANKERL_NANOBENCH_PRIVATE_FP_CONSTRAINT "+wm"
+#        endif
+#    else
+#        define ANKERL_NANOBENCH_PRIVATE_FP_IN_REGISTER() 0
+#    endif
+
 template <typename T>
-void doNotOptimizeAway(T& val) {
+struct IsFpInRegister : std::integral_constant<bool, ANKERL_NANOBENCH(FP_IN_REGISTER) &&
+                                                         (std::is_same<T, float>::value || std::is_same<T, double>::value)> {};
+
+#    if ANKERL_NANOBENCH(FP_IN_REGISTER)
+template <typename T>
+typename std::enable_if<IsFpInRegister<T>::value>::type doNotOptimizeAway(T& val) {
+    // NOLINTNEXTLINE(hicpp-no-assembler)
+    asm volatile("" : ANKERL_NANOBENCH_PRIVATE_FP_CONSTRAINT(val) : : "memory");
+}
+#    endif
+
 #    if defined(__clang__)
+template <typename T>
+typename std::enable_if<!IsFpInRegister<T>::value>::type doNotOptimizeAway(T& val) {
     // NOLINTNEXTLINE(hicpp-no-assembler)
     asm volatile("" : "+r,m"(val) : : "memory");
-#    else
-    // NOLINTNEXTLINE(hicpp-no-assembler)
-    asm volatile("" : "+m,r"(val) : : "memory");
-#    endif
 }
+#    else
+// With separate alternatives ("+m,r"), GCC can write a captured variable's new value to a temporary.
+// Even small aggregates may require memory. Use overloads because an ordinary if can make GCC
+// reserve stack space for the unused "+rm" operand at -O0.
+template <typename T>
+typename std::enable_if<std::is_scalar<T>::value && !IsFpInRegister<T>::value>::type doNotOptimizeAway(T& val) {
+    // NOLINTNEXTLINE(hicpp-no-assembler)
+    asm volatile("" : "+rm"(val) : : "memory");
+}
+
+template <typename T>
+typename std::enable_if<!std::is_scalar<T>::value>::type doNotOptimizeAway(T& val) {
+    // NOLINTNEXTLINE(hicpp-no-assembler)
+    asm volatile("" : "+m"(val) : : "memory");
+}
+#    endif
 #endif
 
 // internally used, but visible because run() is templated.
@@ -1451,7 +1618,8 @@ void doNotOptimizeAway(T& val) {
 ANKERL_NANOBENCH(IGNORE_EFFCPP_PUSH)
 class IterationLogic {
 public:
-    explicit IterationLogic(Bench const& bench);
+    // hasSetup: whether the benchmark runs a setup() before each epoch, which changes the advice it is given.
+    IterationLogic(Bench const& bench ANKERL_NANOBENCH(LIFETIMEBOUND), bool hasSetup);
     IterationLogic(IterationLogic&&) = delete;
     IterationLogic& operator=(IterationLogic&&) = delete;
     IterationLogic(IterationLogic const&) = delete;
@@ -1483,8 +1651,8 @@ public:
     void endMeasure();
     void updateResults(uint64_t numIters);
 
-    ANKERL_NANOBENCH(NODISCARD) PerfCountSet<uint64_t> const& val() const noexcept;
-    ANKERL_NANOBENCH(NODISCARD) PerfCountSet<bool> const& has() const noexcept;
+    ANKERL_NANOBENCH(NODISCARD) PerfCountSet<uint64_t> const& val() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
+    ANKERL_NANOBENCH(NODISCARD) PerfCountSet<bool> const& has() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
 
 private:
 #if ANKERL_NANOBENCH(PERF_COUNTERS)
@@ -1529,11 +1697,21 @@ uint64_t& streamHeaderHash(std::ostream& os);
 // All of these saturate at 0 rather than wrapping: a correction larger than the measurement means
 // the measurement was noise, not that the value is enormous.
 
+// a - b, or 0 when b is the larger. The one place that saturation is written down: hand-rolled, it
+// was six ternaries that had already drifted between '>' and '>=' without anyone noticing, because at
+// a == b the two spellings agree.
+uint64_t saturatingSub(uint64_t a, uint64_t b) noexcept;
+
 // Rounded integer division, for spreading a measured overhead over the iterations it covers.
 uint64_t divRounded(uint64_t a, uint64_t divisor) noexcept;
 
-// Index of the i-th event's value in a PERF_FORMAT_GROUP | PERF_FORMAT_ID read: three header words
-// (nr, time_enabled, time_running), then a value and an id per event.
+// How many uint64_t a PERF_FORMAT_GROUP | PERF_FORMAT_ID read needs for `numEvents` events: three
+// header words (nr, time_enabled, time_running), then a value and an id per event. That layout used
+// to be written down separately at the buffer sizing, at the buffer initialization and here - three
+// places to keep in step on a code path most containers and VMs cannot run at all.
+size_t perfReadFormatSize(size_t numEvents) noexcept;
+
+// Index of the i-th event's value in such a read, which is exactly where the i events before it end.
 size_t perfValueIndex(uint64_t i) noexcept;
 
 // Extrapolates a counter that the kernel could only keep active for part of the measurement, the way
@@ -1602,9 +1780,44 @@ double bonferroniConfidence(size_t numComparisons) noexcept;
 // a tool whose output ends up in a pull request.
 std::pair<double, double> medianInterval(std::vector<double> values, double confidence);
 
+// How many rounds a second stage needs so that its interval is no wider than `targetWidth`.
+//
+// The width of a sign-test interval for the median shrinks as 1/sqrt(n) -- the two order statistics
+// that bracket it sit about z*sqrt(n)/2 ranks either side of the middle, so the distance between
+// them falls off with the square root of the count. So the count that reaches a target width scales
+// with the square of the ratio of widths. Round the requested count up and the cap down to whole
+// blocks of `blockRounds`. The second stage always runs at least as many rounds as the pilot.
+//
+// `observedWidth` and `targetWidth` are both in log space, the space the interval is computed in.
+// A degenerate pilot -- every round identical, so a width of zero -- asks for the minimum rather
+// than dividing by zero.
+size_t roundsForTargetWidth(size_t pilotRounds, double observedWidth, double targetWidth, size_t blockRounds,
+                            size_t maxRounds) noexcept;
+
+// compare() runs its rounds in blocks. A block starts as a cyclic Latin square: numOps rounds, each
+// alternative once in every position. For two alternatives that is ABBA or BAAB, where the position
+// differences to the baseline are +1 and -1. With three they are +1, +1, -2 or -1, -1, +2: the mean
+// cancels, but the median is off by one position, and the median is what gets reported. So beyond two
+// alternatives the square is followed by its mirror image, which negates every difference. Simulated
+// with identical alternatives, a cost per position and no noise, three alternatives over 12 rounds
+// reported a median off by at least half that cost in 61% of the comparisons, and none with the mirror.
+size_t compareBlockRounds(size_t numOps) noexcept;
+
+// Which entry of the block's permutation runs in `slot` of round `roundInBlock`.
+size_t compareOrderIndex(size_t numOps, size_t roundInBlock, size_t slot) noexcept;
+
 // Branch misses cannot exceed the branches they were taken from, and the loop is assumed to mispredict
 // its own exit once - so at least one miss is always attributed to it.
 double correctBranchMisses(uint64_t rawBranchMisses, double correctedBranchInstructions) noexcept;
+
+// Applies a "key=value,key=value" string - the contents of NANOBENCH_CONFIG - to bench, by calling
+// the setter each key is named after. Separate from reading the environment so that it can be tested
+// by handing it a string, rather than through a variable that is spelled putenv on one platform and
+// _putenv_s on another.
+//
+// An entry that cannot be applied appends one message to errors and is skipped; every other entry
+// still applies. Nothing throws, so a typo behaves the same for a consumer built -fno-exceptions.
+void applyConfigString(Bench& bench, std::string const& configStr, std::vector<std::string>& errors);
 
 } // namespace detail
 
@@ -1632,7 +1845,7 @@ public:
 
     BigO(char const* bigOName, RangeMeasure const& scaledRangeMeasure);
     BigO(std::string bigOName, RangeMeasure const& scaledRangeMeasure);
-    ANKERL_NANOBENCH(NODISCARD) std::string const& name() const noexcept;
+    ANKERL_NANOBENCH(NODISCARD) std::string const& name() const noexcept ANKERL_NANOBENCH(LIFETIMEBOUND);
     ANKERL_NANOBENCH(NODISCARD) double constant() const noexcept;
     ANKERL_NANOBENCH(NODISCARD) double normalizedRootMeanSquare() const noexcept;
     ANKERL_NANOBENCH(NODISCARD) bool operator<(BigO const& other) const noexcept;
@@ -1642,8 +1855,8 @@ private:
     double mConstant{};
     double mNormalizedRootMeanSquare{};
 };
-std::ostream& operator<<(std::ostream& os, BigO const& bigO);
-std::ostream& operator<<(std::ostream& os, std::vector<ankerl::nanobench::BigO> const& bigOs);
+std::ostream& operator<<(std::ostream& os ANKERL_NANOBENCH(LIFETIMEBOUND), BigO const& bigO);
+std::ostream& operator<<(std::ostream& os ANKERL_NANOBENCH(LIFETIMEBOUND), std::vector<ankerl::nanobench::BigO> const& bigOs);
 
 } // namespace nanobench
 } // namespace ankerl
@@ -1716,14 +1929,41 @@ ANKERL_NANOBENCH(IGNORE_PADDED_PUSH)
 template <typename SetupOp>
 class SetupRunner {
 public:
-    explicit SetupRunner(SetupOp setupOp, Bench& bench)
+#if ANKERL_NANOBENCH(HAS_LIFETIME_CTOR_SUGGESTIONS)
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wlifetime-safety-intra-tu-constructor-suggestions"
+#endif
+    explicit SetupRunner(SetupOp setupOp, Bench& bench ANKERL_NANOBENCH(LIFETIMEBOUND))
         : mSetupOp(std::move(setupOp))
         , mBench(bench) {}
+#if ANKERL_NANOBENCH(HAS_LIFETIME_CTOR_SUGGESTIONS)
+#    pragma clang diagnostic pop
+#endif
 
     template <typename Op>
-    ANKERL_NANOBENCH_NO_SANITIZE("integer")
     Bench& run(Op&& op) {
-        return mBench.runImpl(mSetupOp, std::forward<Op>(op));
+        struct Guard {
+            explicit Guard(Bench& bench ANKERL_NANOBENCH(LIFETIMEBOUND)) noexcept
+                : mTarget(0 == bench.epochIterations() ? &bench : nullptr) {
+                if (mTarget != nullptr) {
+                    mTarget->epochIterations(1); // Run setup before each measured call
+                }
+            }
+            ~Guard() noexcept {
+                if (mTarget != nullptr) {
+                    mTarget->epochIterations(0);
+                }
+            }
+            Guard(Guard const&) = delete;
+            Guard& operator=(Guard const&) = delete;
+            Guard(Guard&&) = delete;
+            Guard& operator=(Guard&&) = delete;
+
+        private:
+            Bench* const mTarget;
+        } const restoreEpochIterations(mBench);
+
+        return mBench.runImpl(mSetupOp, std::forward<Op>(op), true);
     }
 
     // Bench::run() takes a name, so setup().run() has to as well - otherwise adding a setup to an
@@ -1740,6 +1980,14 @@ public:
         return run(std::forward<Op>(op));
     }
 
+#if ANKERL_NANOBENCH(HAS_STRING_VIEW)
+    template <typename Op>
+    Bench& run(std::string_view benchmarkName, Op&& op) {
+        mBench.name(benchmarkName);
+        return run(std::forward<Op>(op));
+    }
+#endif
+
 private:
     SetupOp mSetupOp;
     Bench& mBench;
@@ -1748,17 +1996,16 @@ ANKERL_NANOBENCH(IGNORE_PADDED_POP)
 } // namespace detail
 
 template <typename Op>
-ANKERL_NANOBENCH_NO_SANITIZE("integer")
 Bench& Bench::run(Op&& op) {
     auto setupOp = [] {};
-    return runImpl(setupOp, std::forward<Op>(op));
+    return runImpl(setupOp, std::forward<Op>(op), false);
 }
 
 template <typename SetupOp, typename Op>
 ANKERL_NANOBENCH_NO_SANITIZE("integer")
-Bench& Bench::runImpl(SetupOp& setupOp, Op&& op) {
+Bench& Bench::runImpl(SetupOp& setupOp, Op&& op, bool hasSetup) {
     // It is important that this method is kept short so the compiler can do better optimizations/ inlining of op()
-    detail::IterationLogic iterationLogic(*this);
+    detail::IterationLogic iterationLogic(*this, hasSetup);
     auto& pc = detail::performanceCounters();
 
     while (auto n = iterationLogic.numIters()) {
@@ -1876,12 +2123,11 @@ void doNotOptimizeAway(T const& val) {
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 #    include <algorithm> // sort, reverse
-#    include <atomic>    // compare_exchange_strong in loop overhead
 #    include <cstdlib>   // getenv
-#    include <cstring>   // strstr, strncmp
 #    include <fstream>   // ifstream to parse proc files
 #    include <iomanip>   // setw, setprecision
 #    include <iostream>  // cout
+#    include <limits>    // numeric_limits, to parse NANOBENCH_CONFIG without overflowing
 #    include <numeric>   // accumulate
 #    include <random>    // random_device
 #    include <sstream>   // to_s in Number
@@ -1905,18 +2151,11 @@ namespace nanobench {
 // helper stuff that is only intended to be used internally
 namespace detail {
 
-struct TableInfo;
-
 // formatting utilities
 namespace fmt {
 
 // groups the integer digits of an already formatted number in threes
 std::string addThousandsSeparators(std::string str, char sep);
-
-class StreamStateRestorer;
-class Number;
-class MarkDownColumn;
-class MarkDownCode;
 
 } // namespace fmt
 } // namespace detail
@@ -1964,6 +2203,12 @@ char const* csv() noexcept {
     return R"DELIM("title";"name";"unit";"batch";"elapsed";"error %";"instructions";"branches";"branch misses";"total"
 {{#result}}"{{title}}";"{{name}}";"{{unit}}";{{batch}};{{median(elapsed)}};{{medianAbsolutePercentError(elapsed)}};{{median(instructions)}};{{median(branchinstructions)}};{{median(branchmisses)}};{{sumProduct(iterations, elapsed)}}
 {{/result}})DELIM";
+}
+
+char const* compareCsv() noexcept {
+    return R"DELIM("title";"name";"relative";"relative low";"relative high";"significant";"tied rounds";"rounds";"elapsed";"error %"
+{{#alternative}}"{{title}}";"{{name}}";{{relative}};{{relativeLow}};{{relativeHigh}};{{significant}};{{tiedRounds}};{{rounds}};{{median(elapsed)}};{{medianAbsolutePercentError(elapsed)}}
+{{/alternative}})DELIM";
 }
 
 char const* htmlBoxplot() noexcept {
@@ -2036,9 +2281,9 @@ char const* json() noexcept {
             "warmup": {{warmup}},
             "relative": {{relative}},
             "median(elapsed)": {{median(elapsed)}},
-            "medianAbsolutePercentError(elapsed)": {{medianAbsolutePercentError(elapsed)}},
+            "medianAbsolutePercentError(elapsed)": {{medianAbsolutePercentErrorOrNull(elapsed)}},
             "median(instructions)": {{median(instructions)}},
-            "medianAbsolutePercentError(instructions)": {{medianAbsolutePercentError(instructions)}},
+            "medianAbsolutePercentError(instructions)": {{medianAbsolutePercentErrorOrNull(instructions)}},
             "median(cpucycles)": {{median(cpucycles)}},
             "median(contextswitches)": {{median(contextswitches)}},
             "median(pagefaults)": {{median(pagefaults)}},
@@ -2079,6 +2324,17 @@ struct Node {
     }
 };
 ANKERL_NANOBENCH(IGNORE_PADDED_POP)
+
+// A node points into the template rather than owning its text, and these two are the only places that
+// have to know it: everywhere else asks for the text or writes it out. Free functions rather than
+// members, so Node stays the plain aggregate that parseMustacheTemplate() brace-initializes.
+static std::string text(Node const& n) {
+    return {n.begin, n.end};
+}
+
+static void writeTo(Node const& n, std::ostream& out) {
+    out.write(n.begin, std::distance(n.begin, n.end));
+}
 
 // NOLINTNEXTLINE(misc-no-recursion)
 static std::vector<Node> parseMustacheTemplate(char const** tpl) {
@@ -2146,7 +2402,7 @@ static bool generateFirstLast(Node const& n, size_t idx, size_t size, std::ostre
     if (doWrite) {
         for (auto const& child : n.children) {
             if (child.type == Node::Type::content) {
-                out.write(child.begin, std::distance(child.begin, child.end));
+                writeTo(child, out);
             }
         }
     }
@@ -2181,69 +2437,41 @@ static bool matchCmdArgs(std::string const& str, std::vector<std::string>& match
     return true;
 }
 
+// One tag: writes `value` when the node names it, and reports whether it did.
+template <size_t N, typename T>
+// NOLINTNEXTLINE(hicpp-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
+static bool writeTag(Node const& n, char const (&tagName)[N], T const& value, std::ostream& out) {
+    if (!(n == tagName)) {
+        return false;
+    }
+    out << value;
+    return true;
+}
+
 static bool generateConfigTag(Node const& n, Config const& config, std::ostream& out) {
     using detail::d;
 
-    if (n == "title") {
-        out << config.mBenchmarkTitle;
-        return true;
-    }
-    if (n == "name") {
-        out << config.mBenchmarkName;
-        return true;
-    }
-    if (n == "unit") {
-        out << config.mUnit;
-        return true;
-    }
-    if (n == "batch") {
-        out << config.mBatch;
-        return true;
-    }
-    if (n == "complexityN") {
-        out << config.mComplexityN;
-        return true;
-    }
-    if (n == "epochs") {
-        out << config.mNumEpochs;
-        return true;
-    }
+    // Not part of the chain below: the chain evaluates the arguments of every tag up to the one that
+    // matches, and measuring the clock's resolution the first time is the one that is not free.
     if (n == "clockResolution") {
         out << d(detail::clockResolution());
         return true;
     }
-    if (n == "clockResolutionMultiple") {
-        out << config.mClockResolutionMultiple;
-        return true;
-    }
-    if (n == "maxEpochTime") {
-        out << d(config.mMaxEpochTime);
-        return true;
-    }
-    if (n == "minEpochTime") {
-        out << d(config.mMinEpochTime);
-        return true;
-    }
-    if (n == "minEpochIterations") {
-        out << config.mMinEpochIterations;
-        return true;
-    }
-    if (n == "epochIterations") {
-        out << config.mEpochIterations;
-        return true;
-    }
-    if (n == "warmup") {
-        out << config.mWarmup;
-        return true;
-    }
-    if (n == "relative") {
-        out << config.mIsRelative;
-        return true;
-    }
-    return false;
+
+    // '||' short-circuits, so at most one of these writes anything and nothing past the match is even
+    // evaluated. Written out as fourteen copies of writeTag()'s body, this was a four-line stanza per
+    // tag whose only compiler-visible mistake - forgetting the `return true` - fell through to
+    // "command not understood" at runtime.
+    return writeTag(n, "title", config.mBenchmarkTitle, out) || writeTag(n, "name", config.mBenchmarkName, out) ||
+           writeTag(n, "unit", config.mUnit, out) || writeTag(n, "batch", config.mBatch, out) ||
+           writeTag(n, "complexityN", config.mComplexityN, out) || writeTag(n, "epochs", config.mNumEpochs, out) ||
+           writeTag(n, "clockResolutionMultiple", config.mClockResolutionMultiple, out) ||
+           writeTag(n, "maxEpochTime", d(config.mMaxEpochTime), out) || writeTag(n, "minEpochTime", d(config.mMinEpochTime), out) ||
+           writeTag(n, "minEpochIterations", config.mMinEpochIterations, out) ||
+           writeTag(n, "epochIterations", config.mEpochIterations, out) || writeTag(n, "warmup", config.mWarmup, out) ||
+           writeTag(n, "relative", config.mIsRelative, out);
 }
 
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 // `elapsed` is seconds, which is rarely the unit anyone wants in a report, and the template language
 // has no arithmetic to fix that afterwards (issue #107). So a time measure may carry a unit suffix -
 // `elapsedms`, `elapsedus`, `elapsedns` - and this resolves it to the measure plus the factor to
@@ -2274,6 +2502,15 @@ static Result::Measure measureFromString(std::string const& str, double& scale) 
 // The one-argument measure commands - {{median(elapsed)}} and friends. Split out of
 // generateResultTag so that adding the unit-scaled measures did not push its cognitive complexity
 // past what clang-tidy accepts.
+// JSON has no infinity and no NaN, so the "...OrNull" tags write null instead.
+static void writeFiniteOrNull(std::ostream& out, double value) {
+    if (std::isfinite(value)) {
+        out << value;
+    } else {
+        out << "null";
+    }
+}
+
 static bool generateMeasureTag(std::string const& command, Result const& r, Result::Measure m, double scale, std::ostream& out) {
     if (command == "median") {
         out << r.median(m) * scale;
@@ -2283,9 +2520,13 @@ static bool generateMeasureTag(std::string const& command, Result const& r, Resu
         out << r.average(m) * scale;
         return true;
     }
+    // a relative error is the same number whatever the unit, so these are not scaled
     if (command == "medianAbsolutePercentError") {
-        // a relative error is the same number whatever the unit, so this one is not scaled
         out << r.medianAbsolutePercentError(m);
+        return true;
+    }
+    if (command == "medianAbsolutePercentErrorOrNull") {
+        writeFiniteOrNull(out, r.medianAbsolutePercentError(m));
         return true;
     }
     if (command == "sum") {
@@ -2303,17 +2544,13 @@ static bool generateMeasureTag(std::string const& command, Result const& r, Resu
     return false;
 }
 
-static std::ostream& generateResultTag(Node const& n, Result const& r, std::ostream& out) {
+static std::ostream& generateResultTag(Node const& n, Result const& r, std::ostream& out ANKERL_NANOBENCH(LIFETIMEBOUND)) {
     if (generateConfigTag(n, r.config(), out)) {
         return out;
     }
-    // match e.g. "median(elapsed)"
-    // g++ 4.8 doesn't implement std::regex :(
-    // static std::regex const regOpArg1("^([a-zA-Z]+)\\(([a-zA-Z]*)\\)$");
-    // std::cmatch matchResult;
-    // if (std::regex_match(n.begin, n.end, matchResult, regOpArg1)) {
+    // match e.g. "median(elapsed)" or "sumProduct(elapsed, iterations)"
     std::vector<std::string> matchResult;
-    if (matchCmdArgs(std::string(n.begin, n.end), matchResult)) {
+    if (matchCmdArgs(text(n), matchResult)) {
         if (matchResult.size() == 2) {
             if (matchResult[0] == "context") {
                 return out << r.context(matchResult[1]);
@@ -2342,11 +2579,8 @@ static std::ostream& generateResultTag(Node const& n, Result const& r, std::ostr
         }
     }
 
-    // match e.g. "sumProduct(elapsed, iterations)"
-    // static std::regex const regOpArg2("^([a-zA-Z]+)\\(([a-zA-Z]*)\\s*,\\s+([a-zA-Z]*)\\)$");
-
     // nothing matches :(
-    ANKERL_NANOBENCH_THROW(std::runtime_error("command '" + std::string(n.begin, n.end) + "' not understood"));
+    ANKERL_NANOBENCH_THROW(std::runtime_error("command '" + text(n) + "' not understood"));
 }
 
 static void generateResultMeasurement(std::vector<Node> const& nodes, size_t idx, Result const& r, std::ostream& out) {
@@ -2355,7 +2589,7 @@ static void generateResultMeasurement(std::vector<Node> const& nodes, size_t idx
             ANKERL_NANOBENCH_LOG("n.type=" << static_cast<int>(n.type));
             switch (n.type) {
             case Node::Type::content:
-                out.write(n.begin, std::distance(n.begin, n.end));
+                writeTo(n, out);
                 break;
 
             case Node::Type::inverted_section:
@@ -2366,7 +2600,7 @@ static void generateResultMeasurement(std::vector<Node> const& nodes, size_t idx
 
             case Node::Type::tag: {
                 double scale = 1.0;
-                auto m = measureFromString(std::string(n.begin, n.end), scale);
+                auto m = measureFromString(text(n), scale);
                 if (m == Result::Measure::_size || !r.has(m)) {
                     out << 0.0;
                 } else {
@@ -2379,31 +2613,65 @@ static void generateResultMeasurement(std::vector<Node> const& nodes, size_t idx
     }
 }
 
-static void generateResult(std::vector<Node> const& nodes, size_t idx, std::vector<Result> const& results, std::ostream& out) {
-    auto const& r = results[idx];
+// The tags a comparison adds on top of a result's. Returns false for anything it does not know, so
+// the caller can fall back to the result tags and a template keeps working whichever it names.
+static bool generateCompareTag(Node const& n, CompareResult const& cmp, size_t idx, std::ostream& out) {
+    if (n == "relative") {
+        out << cmp[idx].relative;
+    } else if (n == "relativeLow") {
+        out << cmp[idx].relativeLow;
+    } else if (n == "relativeHigh") {
+        out << cmp[idx].relativeHigh;
+    } else if (n == "relativeHighOrNull") {
+        writeFiniteOrNull(out, cmp[idx].relativeHigh);
+    } else if (n == "tiedRounds") {
+        out << cmp[idx].tiedRounds;
+    } else if (n == "significant") {
+        out << (cmp.isSignificant(idx) ? 1 : 0);
+    } else if (n == "rounds") {
+        out << cmp.rounds();
+    } else if (n == "comparisons") {
+        out << cmp.comparisons();
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// A {{#measurement}} section: its children once per epoch.
+static void generateMeasurements(std::vector<Node> const& nodes, Result const& r, std::ostream& out) {
+    for (size_t i = 0; i < r.size(); ++i) {
+        generateResultMeasurement(nodes, i, r, out);
+    }
+}
+
+// One entry of a {{#result}} or {{#alternative}} section, of `size` in all. An alternative passes its
+// comparison, whose tags are tried before the result's; `where` names the section in error messages.
+static void generateEntry(std::vector<Node> const& nodes, size_t idx, size_t size, Result const& r, CompareResult const* cmp,
+                          std::string const& where, std::ostream& out) {
     for (auto const& n : nodes) {
-        if (!generateFirstLast(n, idx, results.size(), out)) {
+        if (!generateFirstLast(n, idx, size, out)) {
             ANKERL_NANOBENCH_LOG("n.type=" << static_cast<int>(n.type));
             switch (n.type) {
             case Node::Type::content:
-                out.write(n.begin, std::distance(n.begin, n.end));
+                writeTo(n, out);
                 break;
 
             case Node::Type::inverted_section:
-                ANKERL_NANOBENCH_THROW(std::runtime_error("got a inverted section inside result"));
+                ANKERL_NANOBENCH_THROW(std::runtime_error("got a inverted section inside " + where));
 
             case Node::Type::section:
                 if (n == "measurement") {
-                    for (size_t i = 0; i < r.size(); ++i) {
-                        generateResultMeasurement(n.children, i, r, out);
-                    }
+                    generateMeasurements(n.children, r, out);
                 } else {
-                    ANKERL_NANOBENCH_THROW(std::runtime_error("got a section inside result"));
+                    ANKERL_NANOBENCH_THROW(std::runtime_error("got a section inside " + where));
                 }
                 break;
 
             case Node::Type::tag:
-                generateResultTag(n, r, out);
+                if (nullptr == cmp || !generateCompareTag(n, *cmp, idx, out)) {
+                    generateResultTag(n, r, out);
+                }
                 break;
             }
         }
@@ -2418,6 +2686,10 @@ namespace detail {
 char const* getEnv(char const* name);
 bool isEndlessRunning(std::string const& name);
 bool isWarningsEnabled();
+
+// Applies NANOBENCH_CONFIG to a freshly built Bench, printing whatever it could not use. Every Bench
+// re-reads and re-parses the variable; only the complaining is once per process.
+void applyEnvConfig(Bench& bench);
 
 template <typename T>
 T parseFile(std::string const& filename, bool* fail);
@@ -2434,7 +2706,7 @@ namespace fmt {
 ANKERL_NANOBENCH(IGNORE_PADDED_PUSH)
 class StreamStateRestorer {
 public:
-    explicit StreamStateRestorer(std::ostream& s);
+    explicit StreamStateRestorer(std::ostream& s ANKERL_NANOBENCH(LIFETIMEBOUND));
     ~StreamStateRestorer();
 
     // sets back all stream info that we remembered at construction
@@ -2463,8 +2735,8 @@ public:
     ANKERL_NANOBENCH(NODISCARD) std::string to_s() const;
 
 private:
-    friend std::ostream& operator<<(std::ostream& os, Number const& n);
-    std::ostream& write(std::ostream& os) const;
+    friend std::ostream& operator<<(std::ostream& os ANKERL_NANOBENCH(LIFETIMEBOUND), Number const& n);
+    std::ostream& write(std::ostream& os ANKERL_NANOBENCH(LIFETIMEBOUND)) const;
 
     int mWidth;
     int mPrecision;
@@ -2474,7 +2746,7 @@ private:
 // helper replacement for std::to_string of signed/unsigned numbers so we are locale independent
 std::string to_s(uint64_t n);
 
-std::ostream& operator<<(std::ostream& os, Number const& n);
+std::ostream& operator<<(std::ostream& os ANKERL_NANOBENCH(LIFETIMEBOUND), Number const& n);
 
 ANKERL_NANOBENCH(IGNORE_PADDED_PUSH)
 class MarkDownColumn {
@@ -2507,13 +2779,13 @@ public:
     explicit MarkDownCode(std::string const& what);
 
 private:
-    friend std::ostream& operator<<(std::ostream& os, MarkDownCode const& mdCode);
-    std::ostream& write(std::ostream& os) const;
+    friend std::ostream& operator<<(std::ostream& os ANKERL_NANOBENCH(LIFETIMEBOUND), MarkDownCode const& mdCode);
+    std::ostream& write(std::ostream& os ANKERL_NANOBENCH(LIFETIMEBOUND)) const;
 
     std::string mWhat{};
 };
 
-std::ostream& operator<<(std::ostream& os, MarkDownCode const& mdCode);
+std::ostream& operator<<(std::ostream& os ANKERL_NANOBENCH(LIFETIMEBOUND), MarkDownCode const& mdCode);
 
 } // namespace fmt
 } // namespace detail
@@ -2536,17 +2808,16 @@ void render(char const* mustacheTemplate, std::vector<Result> const& results, st
         ANKERL_NANOBENCH_LOG("n.type=" << static_cast<int>(n.type));
         switch (n.type) {
         case templates::Node::Type::content:
-            out.write(n.begin, std::distance(n.begin, n.end));
+            templates::writeTo(n, out);
             break;
 
         case templates::Node::Type::inverted_section:
-            ANKERL_NANOBENCH_THROW(std::runtime_error("unknown list '" + std::string(n.begin, n.end) + "'"));
+            ANKERL_NANOBENCH_THROW(std::runtime_error("unknown list '" + templates::text(n) + "'"));
 
         case templates::Node::Type::section:
             if (n == "result") {
-                const size_t nbResults = results.size();
-                for (size_t i = 0; i < nbResults; ++i) {
-                    generateResult(n.children, i, results, out);
+                for (size_t i = 0; i < results.size(); ++i) {
+                    templates::generateEntry(n.children, i, results.size(), results[i], nullptr, "result", out);
                 }
             } else if (n == "measurement") {
                 if (results.size() != 1) {
@@ -2555,12 +2826,9 @@ void render(char const* mustacheTemplate, std::vector<Result> const& results, st
                         detail::fmt::to_s(results.size())));
                 }
                 // when we only have a single result, we can immediately go into its measurement.
-                auto const& r = results.front();
-                for (size_t i = 0; i < r.size(); ++i) {
-                    generateResultMeasurement(n.children, i, r, out);
-                }
+                templates::generateMeasurements(n.children, results.front(), out);
             } else {
-                ANKERL_NANOBENCH_THROW(std::runtime_error("render: unknown section '" + std::string(n.begin, n.end) + "'"));
+                ANKERL_NANOBENCH_THROW(std::runtime_error("render: unknown section '" + templates::text(n) + "'"));
             }
             break;
 
@@ -2571,12 +2839,53 @@ void render(char const* mustacheTemplate, std::vector<Result> const& results, st
             } else {
                 // This just uses the last result's config.
                 if (!generateConfigTag(n, results.back().config(), out)) {
-                    ANKERL_NANOBENCH_THROW(std::runtime_error("unknown tag '" + std::string(n.begin, n.end) + "'"));
+                    ANKERL_NANOBENCH_THROW(std::runtime_error("unknown tag '" + templates::text(n) + "'"));
                 }
             }
             break;
         }
     }
+}
+
+void render(char const* mustacheTemplate, CompareResult const& cmp, std::ostream& out) {
+    detail::fmt::StreamStateRestorer const restorer(out);
+
+    out.precision(std::numeric_limits<double>::digits10);
+    auto nodes = templates::parseMustacheTemplate(&mustacheTemplate);
+
+    for (auto const& n : nodes) {
+        ANKERL_NANOBENCH_LOG("n.type=" << static_cast<int>(n.type));
+        switch (n.type) {
+        case templates::Node::Type::content:
+            templates::writeTo(n, out);
+            break;
+
+        case templates::Node::Type::inverted_section:
+            ANKERL_NANOBENCH_THROW(std::runtime_error("unknown list '" + templates::text(n) + "'"));
+
+        case templates::Node::Type::section:
+            if (n == "alternative") {
+                for (size_t i = 0; i < cmp.size(); ++i) {
+                    templates::generateEntry(n.children, i, cmp.size(), cmp[i].result, &cmp, "alternative", out);
+                }
+            } else {
+                ANKERL_NANOBENCH_THROW(std::runtime_error("render: unknown section '" + templates::text(n) + "'"));
+            }
+            break;
+
+        case templates::Node::Type::tag:
+            // Outside the section only the experiment-wide tags mean anything; the baseline's config
+            // answers for the rest, which is what makes a bare {{title}} in a header line work.
+            if (!templates::generateCompareTag(n, cmp, 0, out) && !templates::generateConfigTag(n, cmp[0].result.config(), out)) {
+                ANKERL_NANOBENCH_THROW(std::runtime_error("unknown tag '" + templates::text(n) + "'"));
+            }
+            break;
+        }
+    }
+}
+
+void render(std::string const& mustacheTemplate, CompareResult const& cmp, std::ostream& out) {
+    render(mustacheTemplate.c_str(), cmp, out);
 }
 
 void render(std::string const& mustacheTemplate, std::vector<Result> const& results, std::ostream& out) {
@@ -2661,6 +2970,267 @@ bool isEndlessRunning(std::string const& name) {
 bool isWarningsEnabled() {
     auto const* const suppression = getEnv("NANOBENCH_SUPPRESS_WARNINGS");
     return nullptr == suppression || suppression == std::string("0");
+}
+
+// NANOBENCH_CONFIG ///////////////////////////////////////////////////////////////////////////////
+//
+// The parsing below reports a bad value by returning the reason for it as a string, empty when the
+// value was fine. That is what keeps this usable from a Bench constructor: throwing would be worse
+// than the mistake it reports, and impossible for a consumer built with -fno-exceptions.
+//
+// The numbers are parsed by hand rather than through a stream or std::stoull. Both of those accept
+// "-1" as a uint64_t - the standard has them read a signed value and negate it - which would turn a
+// typo into 18446744073709551615 epochs. Doing it here also keeps the decimal point out of the
+// hands of the global locale, and lets a duration be scaled by an exact power of ten instead of a
+// double multiplication that turns 1.5s into 1499999999ns.
+
+// Everything before the unit of a duration, and every count: "1.5" gives digits 15 and one fraction
+// digit. A sign, an exponent, a second dot and anything that does not fit are all rejected - these
+// are epoch times and iteration counts, not a general purpose number format.
+static std::string parseDecimal(std::string const& str, uint64_t& digits, int& fractionDigits) {
+    digits = 0;
+    fractionDigits = 0;
+    bool seenDot = false;
+    bool seenDigit = false;
+    for (auto ch : str) {
+        if ('.' == ch) {
+            if (seenDot) {
+                return "is not a number";
+            }
+            seenDot = true;
+            continue;
+        }
+        if (ch < '0' || ch > '9') {
+            return "is not a number";
+        }
+        auto const digit = static_cast<uint64_t>(ch - '0');
+        if (digits > (std::numeric_limits<uint64_t>::max() - digit) / 10U) {
+            return "is too large";
+        }
+        digits = digits * 10U + digit;
+        seenDigit = true;
+        if (seenDot) {
+            ++fractionDigits;
+        }
+    }
+    return seenDigit ? std::string() : std::string("is not a number");
+}
+
+// Multiplies by ten `exponent` times, or divides that often when it is negative. Only the last
+// division rounds, so that the digits thrown away before it cannot round up twice.
+static bool scaleByPowerOfTen(uint64_t& value, int exponent) {
+    while (exponent > 0) {
+        if (value > std::numeric_limits<uint64_t>::max() / 10U) {
+            return false;
+        }
+        value *= 10U;
+        --exponent;
+    }
+    while (exponent < 0) {
+        auto const remainder = value % 10U;
+        value /= 10U;
+        if (-1 == exponent && remainder >= 5U) {
+            ++value;
+        }
+        ++exponent;
+    }
+    return true;
+}
+
+// The trailing ns/us/ms/s of a duration. exponent is then the power of ten that turns that unit into
+// nanoseconds, and numberLen how much of value is left in front of it.
+//
+// Every unit is an "s" with an optional metric prefix, which is worth saying that way rather than as
+// a list of four suffixes to try: a list has to put the two character units first, since every one
+// of them also ends in a match for "s", and nothing about the list says so.
+static bool splitTimeUnit(std::string const& value, int& exponent, size_t& numberLen) {
+    if (value.empty() || 's' != value[value.size() - 1]) {
+        return false;
+    }
+    numberLen = value.size() - 1;
+    exponent = 9;
+    if (numberLen > 0) {
+        auto const prefix = value[numberLen - 1];
+        if ('n' == prefix) {
+            exponent = 0;
+            --numberLen;
+        } else if ('u' == prefix) {
+            exponent = 3;
+            --numberLen;
+        } else if ('m' == prefix) {
+            exponent = 6;
+            --numberLen;
+        }
+    }
+    return true;
+}
+
+// A whole number of iterations or epochs.
+static std::string parseCount(std::string const& value, uint64_t& out) {
+    int fractionDigits = 0;
+    std::string reason = parseDecimal(value, out, fractionDigits);
+    if (reason.empty() && fractionDigits > 0) {
+        reason = "is not a whole number";
+    }
+    return reason;
+}
+
+// A number with a required unit, e.g. "1.5s". The unit is required because a bare number reads as
+// whatever the writer had in mind and would be taken as nanoseconds, so "minEpochTime=5" would
+// quietly become a 5ns floor - which is the trap that made one variable per setting, in nanoseconds,
+// the wrong shape for this.
+static std::string parseDuration(std::string const& value, std::chrono::nanoseconds& out) {
+    int unitExponent = 0;
+    size_t numberLen = 0;
+    if (!splitTimeUnit(value, unitExponent, numberLen)) {
+        return "is missing a time unit - use ns, us, ms or s";
+    }
+
+    // Nested, rather than the flatter chain of early returns this wants to be. `return reason;` is
+    // only elided when it is the *only* return of a named local, and clang's -Wnrvo is an error
+    // here; the early return above is fine because it returns a temporary built from a literal.
+    uint64_t digits = 0;
+    int fractionDigits = 0;
+    std::string reason = parseDecimal(value.substr(0, numberLen), digits, fractionDigits);
+    if (reason.empty()) {
+        using Rep = std::chrono::nanoseconds::rep;
+        if (scaleByPowerOfTen(digits, unitExponent - fractionDigits) &&
+            digits <= static_cast<uint64_t>(std::numeric_limits<Rep>::max())) {
+            out = std::chrono::nanoseconds(static_cast<Rep>(digits));
+        } else {
+            reason = "is too large";
+        }
+    }
+    return reason;
+}
+
+// One key, applied by calling the Bench setter it is named after. Going through the setter is what
+// "the keys are the Bench setter names" has to mean to be worth writing down: minEpochIterations
+// turns 0 into 1, and a setter that grows a rule later gets it for a value from the environment too.
+//
+// Arg is spelled at the call site rather than deduced. Every one of these names a setter *and* a
+// getter, and naming the parameter type outright makes picking between them ordinary overload
+// resolution rather than deduction against an overload set.
+template <typename Arg>
+static bool setCount(Bench& bench, std::string const& key, char const* name, Bench& (Bench::*setter)(Arg), std::string const& value,
+                     std::string& reason) {
+    if (key != name) {
+        return false;
+    }
+    uint64_t parsed = 0;
+    reason = parseCount(value, parsed);
+    // size_t is 32 bits on a third of the matrix, and a count that does not survive the trip would
+    // otherwise run a quietly different benchmark than the one that was asked for
+    if (reason.empty() && static_cast<uint64_t>(static_cast<Arg>(parsed)) != parsed) {
+        reason = "is too large";
+    }
+    if (reason.empty()) {
+        (bench.*setter)(static_cast<Arg>(parsed));
+    }
+    return true;
+}
+
+static bool setDuration(Bench& bench, std::string const& key, char const* name, Bench& (Bench::*setter)(std::chrono::nanoseconds),
+                        std::string const& value, std::string& reason) {
+    if (key != name) {
+        return false;
+    }
+    std::chrono::nanoseconds parsed{};
+    reason = parseDuration(value, parsed);
+    if (reason.empty()) {
+        (bench.*setter)(parsed);
+    }
+    return true;
+}
+
+// Everything NANOBENCH_CONFIG understands, each key named exactly once. '||' short-circuits, so at
+// most one of these runs and nothing past the match is even evaluated.
+//
+// This is the shape generateConfigTag() uses for the same seven names in the other direction, and
+// for the reason its comment gives: as a stanza per key, the one mistake the compiler cannot see is
+// a key you classified and then forgot to assign, which falls through to whichever branch was last.
+static bool applyKnownKey(Bench& bench, std::string const& key, std::string const& value, std::string& reason) {
+    return setDuration(bench, key, "minEpochTime", &Bench::minEpochTime, value, reason) ||
+           setDuration(bench, key, "maxEpochTime", &Bench::maxEpochTime, value, reason) ||
+           setCount<size_t>(bench, key, "epochs", &Bench::epochs, value, reason) ||
+           setCount<uint64_t>(bench, key, "warmup", &Bench::warmup, value, reason) ||
+           setCount<uint64_t>(bench, key, "minEpochIterations", &Bench::minEpochIterations, value, reason) ||
+           setCount<uint64_t>(bench, key, "epochIterations", &Bench::epochIterations, value, reason) ||
+           setCount<size_t>(bench, key, "clockResolutionMultiple", &Bench::clockResolutionMultiple, value, reason);
+}
+
+// Sorted, and next to the chain above so that a key added to one and not the other is visible on one
+// screen. Only tuning knobs are there at all: name, title, unit, batch and timeUnit say what a
+// benchmark *is*, and letting a shell variable change those for a whole process would change what
+// the numbers mean rather than how long they take.
+static char const* configKeyList() {
+    return "clockResolutionMultiple, epochIterations, epochs, maxEpochTime, minEpochIterations, minEpochTime, warmup";
+}
+
+static void applyConfigEntry(Bench& bench, std::string const& key, std::string const& value, std::vector<std::string>& errors) {
+    std::string reason;
+    if (!applyKnownKey(bench, key, value, reason)) {
+        errors.push_back("NANOBENCH_CONFIG: unknown key '" + key + "' - valid keys are " + configKeyList());
+    } else if (!reason.empty()) {
+        errors.push_back("NANOBENCH_CONFIG: '" + key + "=" + value + "' " + reason);
+    }
+}
+
+// Whitespace around a key or a value is somebody laying the variable out to be read, not part of
+// what they typed.
+static std::string trimWhitespace(std::string const& str) {
+    char const* const spaces = " \t\n\r\f\v";
+    auto const first = str.find_first_not_of(spaces);
+    if (std::string::npos == first) {
+        return {};
+    }
+    return str.substr(first, str.find_last_not_of(spaces) - first + 1);
+}
+
+void applyConfigString(Bench& bench, std::string const& configStr, std::vector<std::string>& errors) {
+    size_t pos = 0;
+    while (pos < configStr.size()) {
+        auto const comma = configStr.find(',', pos);
+        auto const end = std::string::npos == comma ? configStr.size() : comma;
+        auto const entry = trimWhitespace(configStr.substr(pos, end - pos));
+        pos = end + 1;
+
+        // an empty variable, or a trailing comma, is nothing to complain about
+        if (entry.empty()) {
+            continue;
+        }
+        auto const equals = entry.find('=');
+        if (std::string::npos == equals) {
+            errors.push_back("NANOBENCH_CONFIG: '" + entry + "' is not a key=value pair");
+            continue;
+        }
+        applyConfigEntry(bench, trimWhitespace(entry.substr(0, equals)), trimWhitespace(entry.substr(equals + 1)), errors);
+    }
+}
+
+// Applies NANOBENCH_CONFIG to a freshly built Bench, so that anything the benchmark sets afterwards
+// still wins: the environment moves the default, it does not overrule a benchmark that needs a
+// particular setting to mean anything.
+void applyEnvConfig(Bench& bench) {
+    auto const* const configStr = getEnv("NANOBENCH_CONFIG");
+    if (nullptr == configStr) {
+        return;
+    }
+
+    std::vector<std::string> errors;
+    applyConfigString(bench, configStr, errors);
+
+    // Every Bench parses the variable, but a typo in it is one mistake and gets one message. This is
+    // deliberately not behind NANOBENCH_SUPPRESS_WARNINGS: that hides statements about the machine
+    // being unsuitable, whereas this is a mistake in something the user typed moments ago, and
+    // swallowing it is how somebody ends up believing a sweep ran when it did not.
+    static bool isFirstBench = true;
+    if (isFirstBench) {
+        isFirstBench = false;
+        for (auto const& error : errors) {
+            std::cerr << error << std::endl;
+        }
+    }
 }
 
 void gatherStabilityInformation(std::vector<std::string>& warnings, std::vector<std::string>& recommendations) {
@@ -2841,13 +3411,136 @@ Clock::duration clockResolution() noexcept {
     return sResolution;
 }
 
+// Appends a column unless hideColumn() switched it off.
+//
+// Whether a column *can* be shown - is the counter available at all - and whether the caller wants it
+// are different questions, and interleaving them at every site made it easy to answer one where the
+// other was meant. The availability checks stay next to the values; the visibility policy is here,
+// for every builder below, so a change to how a column is gated is one edit rather than three.
+static void addColumn(std::vector<fmt::MarkDownColumn>& columns, Config const& config, Column column, int width, int precision,
+                      std::string title, std::string suffix, double value) {
+    if (isColumnVisible(config, column)) {
+        columns.emplace_back(width, precision, std::move(title), std::move(suffix), value);
+    }
+}
+
+// The ratio-to-baseline column both table writers put in front of the measurements. Its geometry is
+// here rather than at the two call sites: a header written at one width above rows written at
+// another lines up nowhere.
+static fmt::MarkDownColumn relativeColumn(double percent) {
+    return {11, 1, "relative", "%", percent};
+}
+
+// The performance counter columns of a row, empty when the counters are switched off or the kernel
+// refused them. Split out of measurementColumns() below only to keep both of them under clang-tidy's
+// cognitive complexity limit - the two are read as one list.
+static std::vector<fmt::MarkDownColumn> counterColumns(Config const& config, Result const& result) {
+    std::vector<fmt::MarkDownColumn> columns;
+    if (!config.mShowPerformanceCounters) {
+        return columns;
+    }
+
+    auto const hasIns = result.has(Result::Measure::instructions);
+    auto const hasCyc = result.has(Result::Measure::cpucycles);
+    double const rInsMedian = hasIns ? result.median(Result::Measure::instructions) : 0.0;
+    double const rCycMedian = hasCyc ? result.median(Result::Measure::cpucycles) : 0.0;
+
+    if (hasIns) {
+        addColumn(columns, config, Column::instructions, 18, 2, "ins/" + config.mUnit, "", rInsMedian / config.mBatch);
+    }
+    if (hasCyc) {
+        addColumn(columns, config, Column::cycles, 18, 2, "cyc/" + config.mUnit, "", rCycMedian / config.mBatch);
+    }
+
+    // Which columns a row has must depend only on what the machine can measure, never on what it
+    // measured: keying IPC off the values instead meant a row whose op reported zero instructions
+    // came out one cell short of the header it sits under, and the rest of the table with it.
+    if (hasIns && hasCyc) {
+        addColumn(columns, config, Column::ipc, 9, 3, "IPC", "", rCycMedian <= 0.0 ? 0.0 : rInsMedian / rCycMedian);
+    }
+
+    if (result.has(Result::Measure::branchinstructions)) {
+        double const rBraMedian = result.median(Result::Measure::branchinstructions);
+        addColumn(columns, config, Column::branches, 17, 2, "bra/" + config.mUnit, "", rBraMedian / config.mBatch);
+        if (result.has(Result::Measure::branchmisses)) {
+            double const misses = result.median(Result::Measure::branchmisses);
+            addColumn(columns, config, Column::branchMisses, 10, 1, "miss%", "%",
+                      rBraMedian < 1e-9 ? 0.0 : 100.0 * misses / rBraMedian);
+        }
+    }
+    return columns;
+}
+
+// The columns that describe what was measured, as opposed to how one row relates to another. Both
+// table writers are built out of these: IterationLogic prepends `relative`, a comparison prepends
+// `relative` and `95% CI`, and everything from here on is the same table in both.
+//
+// It is one function because it used to be two copies, and the copies drifted exactly the way copies
+// do: the comparison table silently lost the performance counters it collects anyway and the context
+// columns, and hideColumn() went inert there until it was patched separately. Adding a column here
+// adds it to both.
+//
+// Takes the Config rather than the Bench because a comparison has no Bench to ask - every Result
+// carries a copy of the config it was measured under, which is the same object either way.
+static std::vector<fmt::MarkDownColumn> measurementColumns(Config const& config, Result const& result) {
+    std::vector<fmt::MarkDownColumn> columns;
+
+    auto const median = result.median(Result::Measure::elapsed);
+
+    if (config.mComplexityN > 0.0) {
+        addColumn(columns, config, Column::complexityN, 14, 0, "complexityN", "", config.mComplexityN);
+    }
+
+    // context columns come before the measurements: they say which benchmark this row is, and that
+    // reads better on the left. A row without the variable gets a blank cell rather than a missing
+    // column, so the table stays rectangular.
+    for (auto const& variableName : config.mContextColumns) {
+        auto it = config.mContext.find(variableName);
+        auto const width = static_cast<int>((std::max)(variableName.size() + 3, static_cast<size_t>(11)));
+        columns.emplace_back(width, variableName, it == config.mContext.end() ? std::string() : it->second);
+    }
+
+    addColumn(columns, config, Column::timePerUnit, 22, 2, config.mTimeUnitName + "/" + config.mUnit, "",
+              median / (config.mTimeUnit.count() * config.mBatch));
+    addColumn(columns, config, Column::unitPerSecond, 22, 2, config.mUnit + "/s", "", median <= 0.0 ? 0.0 : config.mBatch / median);
+    addColumn(columns, config, Column::error, 10, 1, "err%", "%", result.medianAbsolutePercentError(Result::Measure::elapsed) * 100.0);
+
+    auto const counters = counterColumns(config, result);
+    columns.insert(columns.end(), counters.begin(), counters.end());
+
+    addColumn(columns, config, Column::total, 12, 2, "total", "",
+              result.sumProduct(Result::Measure::iterations, Result::Measure::elapsed));
+    return columns;
+}
+
+// The markdown table's header and separator lines.
+//
+// Both table writers go through this, because the table is not rectangular in the obvious sense: the
+// last cell holds the table's title on the header line and a benchmark's name on a data line, and the
+// separator's last cell is one dash per title character, so it is one character wider than the header
+// cell above it. What lines up - and what the tests assert on - is the offset of the last '|'. Two
+// spellings of that convention agree only until one of them changes.
+static void writeTableHeaderLines(std::ostream& os, std::vector<fmt::MarkDownColumn> const& columns, std::string const& title) {
+    os << std::endl;
+    for (auto const& col : columns) {
+        os << col.title();
+    }
+    os << "| " << title << std::endl;
+
+    for (auto const& col : columns) {
+        os << col.separator();
+    }
+    os << "|:" << std::string(title.size() + 1U, '-') << std::endl;
+}
+
 ANKERL_NANOBENCH(IGNORE_PADDED_PUSH)
 struct IterationLogic::Impl {
     enum class State { warmup, upscaling_runtime, measuring, endless };
 
-    explicit Impl(Bench const& bench)
+    Impl(Bench const& bench ANKERL_NANOBENCH(LIFETIMEBOUND), bool hasSetup)
         : mBench(bench)
-        , mResult(bench.config()) {
+        , mResult(bench.config())
+        , mHasSetup(hasSetup) {
         printStabilityInformationOnce(mBench.output());
         printPerformanceCounterHintOnce(mBench.output(), mBench.performanceCounters());
 
@@ -2883,15 +3576,16 @@ struct IterationLogic::Impl {
     // directly calculates new iters based on elapsed&iters, and stretches the epoch by 0-20% of random noise so epochs
     // don't get into lockstep with periodic disturbances. Makes sure we don't under- or overflow.
     ANKERL_NANOBENCH(NODISCARD) uint64_t calcBestNumIters(std::chrono::nanoseconds elapsed, uint64_t iters) noexcept {
+        // A warmup can skip calibration and leave the first measured epoch with no ticks to scale from.
+        if (elapsed.count() == 0) {
+            return mTargetRuntimePerEpoch.count() > 0 ? mNumIters : mBench.minEpochIterations();
+        }
         auto doubleElapsed = d(elapsed);
         auto doubleTargetRuntimePerEpoch = d(mTargetRuntimePerEpoch);
         auto doubleNewIters = doubleTargetRuntimePerEpoch / doubleElapsed * d(iters);
 
-        // An elapsed time of 0 (possible with a coarse clock) makes the division above produce infinity, or even NaN
-        // when the target runtime is 0 as well. Comparing with '!(a >= b)' instead of 'a < b' replaces NaN with the
-        // minimum too, so an epoch never ends up with a nonsensical number of iterations.
         auto doubleMinEpochIters = d(mBench.minEpochIterations());
-        if (!(doubleNewIters >= doubleMinEpochIters)) {
+        if (doubleNewIters < doubleMinEpochIters) {
             doubleNewIters = doubleMinEpochIters;
         }
         doubleNewIters *= 1.0 + 0.2 * mRng.uniform01();
@@ -2912,6 +3606,14 @@ struct IterationLogic::Impl {
         } else {
             mNumIters = calcBestNumIters(elapsed, mNumIters);
         }
+    }
+
+    // Keeps an epoch's measurement and sizes the next epoch from everything measured so far.
+    void recordEpoch(std::chrono::nanoseconds elapsed, PerformanceCounters const& pc) {
+        mTotalElapsed += elapsed;
+        mTotalNumIters += mNumIters;
+        mResult.add(elapsed, mNumIters, pc);
+        mNumIters = calcNextNumIters(mTotalElapsed, mTotalNumIters);
     }
 
     void add(std::chrono::nanoseconds elapsed, PerformanceCounters const& pc) noexcept {
@@ -2938,10 +3640,7 @@ struct IterationLogic::Impl {
             if (isCloseEnoughForMeasurements(elapsed)) {
                 // if we are close enough, add measurement and switch to always measuring
                 mState = State::measuring;
-                mTotalElapsed += elapsed;
-                mTotalNumIters += mNumIters;
-                mResult.add(elapsed, mNumIters, pc);
-                mNumIters = calcNextNumIters(mTotalElapsed, mTotalNumIters);
+                recordEpoch(elapsed, pc);
             } else {
                 upscale(elapsed);
             }
@@ -2950,10 +3649,7 @@ struct IterationLogic::Impl {
         case State::measuring:
             // just add measurements - no questions asked. Even when runtime is low. But we can't ignore
             // that fluctuation, or else we would bias the result
-            mTotalElapsed += elapsed;
-            mTotalNumIters += mNumIters;
-            mResult.add(elapsed, mNumIters, pc);
-            mNumIters = calcNextNumIters(mTotalElapsed, mTotalNumIters);
+            recordEpoch(elapsed, pc);
             break;
 
         case State::endless:
@@ -2972,150 +3668,121 @@ struct IterationLogic::Impl {
                                            << oldIters << ", mNumIters=" << mNumIters << ", mState=" << static_cast<int>(mState));
     }
 
-    // NOLINTNEXTLINE(readability-function-cognitive-complexity)
     void showResult(std::string const& errorMessage) const {
         ANKERL_NANOBENCH_LOG(errorMessage);
 
-        if (mBench.output() != nullptr) {
-            // prepare column data ///////
-            std::vector<fmt::MarkDownColumn> columns;
+        if (nullptr == mBench.output()) {
+            return;
+        }
 
-            // Whether a column *can* be shown (is the counter available, is relative() on) and whether
-            // the caller *wants* it are different questions, and interleaving them at every site made it
-            // easy to answer one where the other was meant. The availability checks stay below; the
-            // visibility policy lives here.
-            auto addColumn = [&](Column column, int width, int precision, std::string title, std::string suffix, double value) {
-                if (mBench.isColumnVisible(column)) {
-                    columns.emplace_back(width, precision, std::move(title), std::move(suffix), value);
-                }
-            };
+        // prepare column data ///////
+        std::vector<fmt::MarkDownColumn> columns;
+        auto const rMedian = mResult.median(Result::Measure::elapsed);
 
-            auto rMedian = mResult.median(Result::Measure::elapsed);
-
-            if (mBench.relative()) {
-                double d = 100.0;
-                if (!mBench.results().empty()) {
-                    // Every other column is per unit, so this one has to be as well. Comparing the raw epoch times would
-                    // give a skewed percentage as soon as the baseline was run with a different batch size.
-                    // See https://github.com/martinus/nanobench/issues/131
-                    // This is (baseline / baselineBatch) / (rMedian / batch) as a single fraction, so one guard does.
-                    auto const& baseline = mBench.results().front();
-                    auto const num = baseline.median(Result::Measure::elapsed) * mBench.batch();
-                    auto const den = rMedian * baseline.config().mBatch;
-                    d = den <= 0.0 ? 0.0 : num / den * 100.0;
-                }
-                addColumn(Column::relative, 11, 1, "relative", "%", d);
+        if (mBench.relative()) {
+            double relativePercent = 100.0;
+            if (!mBench.results().empty()) {
+                // Every other column is per unit, so this one has to be as well. Comparing the raw epoch times would
+                // give a skewed percentage as soon as the baseline was run with a different batch size.
+                // See https://github.com/martinus/nanobench/issues/131
+                // This is (baseline / baselineBatch) / (rMedian / batch) as a single fraction, so one guard does.
+                auto const& baseline = mBench.results().front();
+                auto const num = baseline.median(Result::Measure::elapsed) * mBench.batch();
+                auto const den = rMedian * baseline.config().mBatch;
+                relativePercent = den <= 0.0 ? 0.0 : num / den * 100.0;
             }
-
-            if (mBench.complexityN() > 0) {
-                addColumn(Column::complexityN, 14, 0, "complexityN", "", mBench.complexityN());
-            }
-
-            // context columns come before the measurements: they say which benchmark this row is, and
-            // that reads better on the left. A row without the variable gets a blank cell rather than
-            // a missing column, so the table stays rectangular.
-            auto const& ctx = mResult.config().mContext;
-            for (auto const& variableName : mResult.config().mContextColumns) {
-                auto it = ctx.find(variableName);
-                auto const width = static_cast<int>((std::max)(variableName.size() + 3, static_cast<size_t>(11)));
-                columns.emplace_back(width, variableName, it == ctx.end() ? std::string() : it->second);
-            }
-
-            addColumn(Column::timePerUnit, 22, 2, mBench.timeUnitName() + "/" + mBench.unit(), "",
-                      rMedian / (mBench.timeUnit().count() * mBench.batch()));
-            addColumn(Column::unitPerSecond, 22, 2, mBench.unit() + "/s", "", rMedian <= 0.0 ? 0.0 : mBench.batch() / rMedian);
-
-            double const rErrorMedian = mResult.medianAbsolutePercentError(Result::Measure::elapsed);
-            addColumn(Column::error, 10, 1, "err%", "%", rErrorMedian * 100.0);
-
-            double rInsMedian = -1.0;
-            if (mBench.performanceCounters() && mResult.has(Result::Measure::instructions)) {
-                rInsMedian = mResult.median(Result::Measure::instructions);
-                addColumn(Column::instructions, 18, 2, "ins/" + mBench.unit(), "", rInsMedian / mBench.batch());
-            }
-
-            double rCycMedian = -1.0;
-            if (mBench.performanceCounters() && mResult.has(Result::Measure::cpucycles)) {
-                rCycMedian = mResult.median(Result::Measure::cpucycles);
-                addColumn(Column::cycles, 18, 2, "cyc/" + mBench.unit(), "", rCycMedian / mBench.batch());
-            }
-            if (rInsMedian > 0.0 && rCycMedian > 0.0) {
-                addColumn(Column::ipc, 9, 3, "IPC", "", rCycMedian <= 0.0 ? 0.0 : rInsMedian / rCycMedian);
-            }
-            if (mBench.performanceCounters() && mResult.has(Result::Measure::branchinstructions)) {
-                double const rBraMedian = mResult.median(Result::Measure::branchinstructions);
-                addColumn(Column::branches, 17, 2, "bra/" + mBench.unit(), "", rBraMedian / mBench.batch());
-                if (mResult.has(Result::Measure::branchmisses)) {
-                    double p = 0.0;
-                    if (rBraMedian >= 1e-9) {
-                        p = 100.0 * mResult.median(Result::Measure::branchmisses) / rBraMedian;
-                    }
-                    addColumn(Column::branchMisses, 10, 1, "miss%", "%", p);
-                }
-            }
-
-            addColumn(Column::total, 12, 2, "total", "", mResult.sumProduct(Result::Measure::iterations, Result::Measure::elapsed));
-
-            // write everything
-            auto& os = *mBench.output();
-
-            // combine all elements that are relevant for printing the header
-            uint64_t hash = 0;
-            hash = hash_combine(std::hash<std::string>{}(mBench.unit()), hash);
-            hash = hash_combine(std::hash<std::string>{}(mBench.title()), hash);
-            hash = hash_combine(std::hash<std::string>{}(mBench.timeUnitName()), hash);
-            hash = hash_combine(std::hash<double>{}(mBench.timeUnit().count()), hash);
-            hash = hash_combine(std::hash<bool>{}(mBench.relative()), hash);
-            hash = hash_combine(std::hash<bool>{}(mBench.performanceCounters()), hash);
-            // hiding a column or adding a context one changes the shape of the table, so it needs a
-            // fresh header - otherwise the rows below the old one no longer line up with it
-            hash = hash_combine(std::hash<uint32_t>{}(mBench.config().mHiddenColumns), hash);
-            for (auto const& variableName : mBench.config().mContextColumns) {
-                hash = hash_combine(std::hash<std::string>{}(variableName), hash);
-            }
-
-            auto& lastHeaderHash = streamHeaderHash(os);
-            if (hash != lastHeaderHash) {
-                lastHeaderHash = hash;
-
-                // no result yet, print header
-                os << std::endl;
-                for (auto const& col : columns) {
-                    os << col.title();
-                }
-                os << "| " << mBench.title() << std::endl;
-
-                for (auto const& col : columns) {
-                    os << col.separator();
-                }
-                os << "|:" << std::string(mBench.title().size() + 1U, '-') << std::endl;
-            }
-
-            if (!errorMessage.empty()) {
-                for (auto const& col : columns) {
-                    os << col.invalid();
-                }
-                os << "| :boom: " << fmt::MarkDownCode(mBench.name()) << " (" << errorMessage << ')' << std::endl;
-            } else {
-                for (auto const& col : columns) {
-                    os << col.value();
-                }
-                os << "| ";
-                auto showUnstable = isWarningsEnabled() && rErrorMedian >= 0.05;
-                if (showUnstable) {
-                    os << ":wavy_dash: ";
-                }
-                os << fmt::MarkDownCode(mBench.name());
-                if (showUnstable) {
-                    auto avgIters = d(mTotalNumIters) / d(mBench.epochs());
-                    auto suggestedIters = u64(avgIters * 10);
-
-                    os << " (Unstable with ~" << detail::fmt::Number(1, 1, avgIters)
-                       << " iters. Increase `minEpochIterations` to e.g. " << suggestedIters << ")";
-                }
-                os << std::endl;
+            if (isColumnVisible(mBench.config(), Column::relative)) {
+                columns.push_back(relativeColumn(relativePercent));
             }
         }
+
+        // everything a comparison table shows too
+        auto const measurements = measurementColumns(mResult.config(), mResult);
+        columns.insert(columns.end(), measurements.begin(), measurements.end());
+
+        double const rErrorMedian = mResult.medianAbsolutePercentError(Result::Measure::elapsed);
+
+        // write everything
+        auto& os = *mBench.output();
+
+        // The shape of the table *is* the columns it has, so that is what decides whether the header
+        // above the previous row still fits this one. Hashing a hand-kept list of the config fields
+        // that influence the columns meant every conditional column had a second place to be
+        // remembered, two hundred lines from the one that adds it - and complexityN, which
+        // measurementColumns() adds only when it is set, had already been forgotten there.
+        uint64_t hash = 0;
+        hash = hash_combine(std::hash<std::string>{}(mBench.title()), hash);
+        for (auto const& col : columns) {
+            hash = hash_combine(std::hash<std::string>{}(col.title()), hash);
+        }
+
+        auto& lastHeaderHash = streamHeaderHash(os);
+        if (hash != lastHeaderHash) {
+            lastHeaderHash = hash;
+            writeTableHeaderLines(os, columns, mBench.title());
+        }
+
+        if (!errorMessage.empty()) {
+            for (auto const& col : columns) {
+                os << col.invalid();
+            }
+            os << "| :boom: " << fmt::MarkDownCode(mBench.name()) << " (" << errorMessage << ')' << std::endl;
+            return;
+        }
+
+        for (auto const& col : columns) {
+            os << col.value();
+        }
+        os << "| ";
+        auto const note = instabilityNote(rMedian, rErrorMedian);
+        if (!note.empty()) {
+            os << ":wavy_dash: ";
+        }
+        os << fmt::MarkDownCode(mBench.name()) << note << std::endl;
+    }
+
+    // What to say after a benchmark's name when its number should not be trusted, or nothing.
+    //
+    // An epoch too short for the clock comes first, because it also hides the other reason: every
+    // epoch includes one Clock::now() call, which costs about one clockResolution(), so a single call
+    // to a 30ns op reads as 50ns. On a clock that ticks in 10ns steps every epoch then reads the same,
+    // and err% shows a reassuring 0.0%. Below 100 resolutions that bias exceeds 1%. Automatic sizing
+    // aims at clockResolutionMultiple() resolutions - 1000 unless lowered - so with the defaults it is
+    // an exact epochIterations() that gets here: set by the user, or by setup(), which defaults to one
+    // call per epoch. Lowering clockResolutionMultiple() and minEpochTime() gets automatic sizing here too.
+    //
+    // An exact epochIterations() also ignores minEpochIterations(), so that is the knob to name then.
+    ANKERL_NANOBENCH(NODISCARD) std::string instabilityNote(double rMedian, double rErrorMedian) const {
+        if (!isWarningsEnabled()) {
+            return {};
+        }
+        auto const avgIters = d(mTotalNumIters) / d(mBench.epochs());
+        char const* what = "Unstable";
+        auto suggestedIters = u64(avgIters * 10);
+
+        // Per-iteration time times the iterations of an average epoch. In whole nanoseconds, the clock's own unit,
+        // so that an epoch of exactly 100 ticks cannot round below the threshold.
+        auto const tick = std::chrono::duration<double, std::nano>(clockResolution()).count();
+        auto const threshold = tick * 100.0;
+        auto const epoch = std::round(rMedian * avgIters * 1e9);
+        if (epoch < threshold) {
+            // Scaled to what automatic sizing would aim for, and never below the threshold itself. An epoch that read
+            // as zero ticks counts as one tick, so the ratio stays finite. Rounded up, and always more than the
+            // current count: rounding down suggests a count that still falls short, or the one already used.
+            what = "Too short for the clock";
+            auto const aim = (std::max)(d(mTargetRuntimePerEpoch.count()), threshold);
+            auto const needed = std::ceil(avgIters * aim / (std::max)(epoch, tick));
+            suggestedIters = u64((std::max)(needed, std::floor(avgIters) + 1.0));
+        } else if (rErrorMedian < 0.05) {
+            return {};
+        }
+
+        // More calls per epoch with a setup() means more calls per setup, which is only right when they can share it.
+        // For an op that consumes its input, the bare advice would bring back exactly the measurement setup() is there
+        // to prevent: one call on fresh input and the rest on what it left.
+        return std::string(" (") + what + " with ~" + fmt::Number(1, 1, avgIters).to_s() + " iters. " +
+               (mHasSetup ? "If calls can share one setup, increase `" : "Increase `") +
+               (hasExactNumIters() ? "epochIterations" : "minEpochIterations") + "` to e.g. " + fmt::to_s(suggestedIters) + ")";
     }
 
     ANKERL_NANOBENCH(NODISCARD) bool isCloseEnoughForMeasurements(std::chrono::nanoseconds elapsed) const noexcept {
@@ -3130,11 +3797,12 @@ struct IterationLogic::Impl {
     std::chrono::nanoseconds mTotalElapsed{};          // NOLINT(misc-non-private-member-variables-in-classes)
     uint64_t mTotalNumIters = 0;                       // NOLINT(misc-non-private-member-variables-in-classes)
     State mState = State::upscaling_runtime;           // NOLINT(misc-non-private-member-variables-in-classes)
+    bool mHasSetup = false;                            // NOLINT(misc-non-private-member-variables-in-classes)
 };
 ANKERL_NANOBENCH(IGNORE_PADDED_POP)
 
-IterationLogic::IterationLogic(Bench const& bench)
-    : mPimpl(new Impl(bench)) {}
+IterationLogic::IterationLogic(Bench const& bench, bool hasSetup)
+    : mPimpl(new Impl(bench, hasSetup)) {}
 
 IterationLogic::~IterationLogic() {
     delete mPimpl;
@@ -3155,12 +3823,20 @@ void IterationLogic::moveResultTo(std::vector<Result>& results) noexcept {
 
 // The counter arithmetic, deliberately outside the PERF_COUNTERS guard - see the declarations.
 
+uint64_t saturatingSub(uint64_t a, uint64_t b) noexcept {
+    return a >= b ? a - b : UINT64_C(0);
+}
+
 uint64_t divRounded(uint64_t a, uint64_t divisor) noexcept {
     return (a + divisor / 2) / divisor;
 }
 
+size_t perfReadFormatSize(size_t numEvents) noexcept {
+    return 3U + numEvents * 2U;
+}
+
 size_t perfValueIndex(uint64_t i) noexcept {
-    return static_cast<size_t>(3 + i * 2);
+    return perfReadFormatSize(static_cast<size_t>(i));
 }
 
 uint64_t scaleMultiplexed(uint64_t value, uint64_t timeEnabled, uint64_t timeRunning) noexcept {
@@ -3175,26 +3851,56 @@ uint64_t scaleMultiplexed(uint64_t value, uint64_t timeEnabled, uint64_t timeRun
 
 ANKERL_NANOBENCH_NO_SANITIZE("integer", "undefined")
 uint64_t correctOverhead(uint64_t value, uint64_t measuringOverhead, uint64_t loopOverheadPerIter, uint64_t numIters) noexcept {
-    value = value >= measuringOverhead ? value - measuringOverhead : UINT64_C(0);
-    auto const loopCorrection = loopOverheadPerIter * numIters;
-    return value >= loopCorrection ? value - loopCorrection : UINT64_C(0);
+    return saturatingSub(saturatingSub(value, measuringOverhead), loopOverheadPerIter * numIters);
 }
 
 ANKERL_NANOBENCH_NO_SANITIZE("integer", "undefined")
 uint64_t loopOverheadPerIteration(uint64_t single, uint64_t doubled, uint64_t measuringOverhead, uint64_t numIters) noexcept {
-    auto const m1 = single > measuringOverhead ? single - measuringOverhead : UINT64_C(0);
-    auto const m2 = doubled > measuringOverhead ? doubled - measuringOverhead : UINT64_C(0);
+    auto const m1 = saturatingSub(single, measuringOverhead);
+    auto const m2 = saturatingSub(doubled, measuringOverhead);
     // the second run does the work twice, so twice the first run minus the second is what the loop
     // costs on its own
-    auto const overhead = m1 * 2 > m2 ? m1 * 2 - m2 : UINT64_C(0);
-    return divRounded(overhead, numIters);
+    return divRounded(saturatingSub(m1 * 2, m2), numIters);
 }
 
 ANKERL_NANOBENCH_NO_SANITIZE("integer", "undefined")
 uint64_t correctBranchInstructions(uint64_t rawBranchInstructions, uint64_t numIters) noexcept {
     // one branch per iteration for the loop, plus the one that ends it
-    auto const loopBranches = numIters + 1U;
-    return rawBranchInstructions > loopBranches ? rawBranchInstructions - loopBranches : UINT64_C(0);
+    return saturatingSub(rawBranchInstructions, numIters + 1U);
+}
+
+size_t roundsForTargetWidth(size_t pilotRounds, double observedWidth, double targetWidth, size_t blockRounds,
+                            size_t maxRounds) noexcept {
+    auto rounds = pilotRounds;
+    if (pilotRounds > 0U && targetWidth > 0.0 && observedWidth > targetWidth) {
+        auto const factor = (observedWidth / targetWidth) * (observedWidth / targetWidth);
+        // Round the cap down before rounding the requested count up to a whole block.
+        if (0U != blockRounds) {
+            maxRounds -= maxRounds % blockRounds;
+        }
+        auto const wanted = std::ceil(d(pilotRounds) * factor);
+        rounds = wanted >= d(maxRounds) ? maxRounds : static_cast<size_t>(wanted);
+    }
+    // Keep the pilot minimum even when the cap is smaller. Too few rounds can leave the
+    // second stage without a finite confidence interval.
+    if (rounds < pilotRounds) {
+        rounds = pilotRounds;
+    }
+    // whole blocks, so every alternative is measured the same number of times
+    if (0U != blockRounds && 0U != rounds % blockRounds) {
+        rounds += blockRounds - (rounds % blockRounds);
+    }
+    return rounds;
+}
+
+size_t compareBlockRounds(size_t numOps) noexcept {
+    return numOps > 2U ? 2U * numOps : numOps;
+}
+
+size_t compareOrderIndex(size_t numOps, size_t roundInBlock, size_t slot) noexcept {
+    // rotated one step per round, and in reversed slot order for the mirror image
+    auto const position = roundInBlock < numOps ? slot : numOps - 1U - slot;
+    return (position + roundInBlock) % numOps;
 }
 
 double correctBranchMisses(uint64_t rawBranchMisses, double correctedBranchInstructions) noexcept {
@@ -3251,14 +3957,13 @@ ANKERL_NANOBENCH(IGNORE_PADDED_PUSH)
 class LinuxPerformanceCounters {
 public:
     struct Target {
-        Target(uint64_t* targetValue_, bool correctMeasuringOverhead_, bool correctLoopOverhead_)
+        // The measuring overhead is always subtracted; the loop's own overhead only where the loop adds to the count.
+        Target(uint64_t* targetValue_ ANKERL_NANOBENCH(LIFETIMEBOUND), bool correctLoopOverhead_)
             : targetValue(targetValue_)
-            , correctMeasuringOverhead(correctMeasuringOverhead_)
             , correctLoopOverhead(correctLoopOverhead_) {}
 
-        uint64_t* targetValue{};         // NOLINT(misc-non-private-member-variables-in-classes)
-        bool correctMeasuringOverhead{}; // NOLINT(misc-non-private-member-variables-in-classes)
-        bool correctLoopOverhead{};      // NOLINT(misc-non-private-member-variables-in-classes)
+        uint64_t* targetValue{};    // NOLINT(misc-non-private-member-variables-in-classes)
+        bool correctLoopOverhead{}; // NOLINT(misc-non-private-member-variables-in-classes)
     };
 
     LinuxPerformanceCounters() = default;
@@ -3267,11 +3972,6 @@ public:
     LinuxPerformanceCounters& operator=(LinuxPerformanceCounters const&) = delete;
     LinuxPerformanceCounters& operator=(LinuxPerformanceCounters&&) = delete;
     ~LinuxPerformanceCounters();
-
-    // quick operation
-    inline void start() {}
-
-    inline void stop() {}
 
     bool monitor(perf_sw_ids swId, Target target);
     bool monitor(perf_hw_id hwId, Target target);
@@ -3323,14 +4023,14 @@ public:
     // exactly what `perf stat` does. Without this, cycles/instructions/branches are silently underreported - e.g. when
     // the NMI watchdog occupies one of the counters, or in a VM that exposes a restricted PMU.
     inline void scaleCounters() noexcept {
-        auto const timeEnabled = mCounters[1] - mTotalTimeEnabledNanos;
-        auto const timeRunning = mCounters[2] - mTotalTimeRunningNanos;
-        mTotalTimeEnabledNanos = mCounters[1];
-        mTotalTimeRunningNanos = mCounters[2];
+        auto const enabled = timeEnabled() - mTotalTimeEnabledNanos;
+        auto const running = timeRunning() - mTotalTimeRunningNanos;
+        mTotalTimeEnabledNanos = timeEnabled();
+        mTotalTimeRunningNanos = timeRunning();
 
-        for (uint64_t i = 0; i < mCounters[0]; ++i) {
+        for (uint64_t i = 0; i < numEvents(); ++i) {
             auto const idx = perfValueIndex(i);
-            mCounters[idx] = scaleMultiplexed(mCounters[idx], timeEnabled, timeRunning);
+            mCounters[idx] = scaleMultiplexed(mCounters[idx], enabled, running);
         }
     }
 
@@ -3345,16 +4045,14 @@ public:
     template <typename Op>
     ANKERL_NANOBENCH_NO_SANITIZE("integer", "undefined")
     void calibrate(Op&& op) {
-        // clear current calibration data,
+        // clear current calibration data, so a measurement that fails below subtracts nothing rather
+        // than something stale
         for (auto& v : mCalibratedOverhead) {
             v = UINT64_C(0);
         }
 
-        // create new calibration data
-        auto newCalibration = mCalibratedOverhead;
-        for (auto& v : newCalibration) {
-            v = (std::numeric_limits<uint64_t>::max)();
-        }
+        // the new data is a minimum over 100 runs, so it starts at the maximum
+        std::vector<uint64_t> newCalibration(mCalibratedOverhead.size(), (std::numeric_limits<uint64_t>::max)());
         for (size_t iter = 0; iter < 100; ++iter) {
             beginMeasure();
             op();
@@ -3364,10 +4062,7 @@ public:
             }
 
             for (size_t i = 0; i < newCalibration.size(); ++i) {
-                auto diff = mCounters[i];
-                if (newCalibration[i] > diff) {
-                    newCalibration[i] = diff;
-                }
+                newCalibration[i] = (std::min)(newCalibration[i], mCounters[i]);
             }
         }
 
@@ -3410,12 +4105,23 @@ public:
 private:
     bool monitor(uint32_t type, uint64_t eventid, Target target);
 
+    // The three header words of the last read, by name rather than by index.
+    ANKERL_NANOBENCH(NODISCARD) uint64_t numEvents() const noexcept {
+        return mCounters[0];
+    }
+    ANKERL_NANOBENCH(NODISCARD) uint64_t timeEnabled() const noexcept {
+        return mCounters[1];
+    }
+    ANKERL_NANOBENCH(NODISCARD) uint64_t timeRunning() const noexcept {
+        return mCounters[2];
+    }
+
     std::map<uint64_t, Target> mIdToTarget{};
 
-    // start with minimum size of 3 for read_format
-    std::vector<uint64_t> mCounters = std::vector<uint64_t>(3);
-    std::vector<uint64_t> mCalibratedOverhead = std::vector<uint64_t>(3);
-    std::vector<uint64_t> mLoopOverhead = std::vector<uint64_t>(3);
+    // no events monitored yet, so just the read_format header
+    std::vector<uint64_t> mCounters = std::vector<uint64_t>(perfReadFormatSize(0));
+    std::vector<uint64_t> mCalibratedOverhead = std::vector<uint64_t>(perfReadFormatSize(0));
+    std::vector<uint64_t> mLoopOverhead = std::vector<uint64_t>(perfReadFormatSize(0));
 
     // PERF_EVENT_IOC_RESET resets the counters, but not time_enabled/time_running: those keep accumulating over the
     // whole lifetime of the event. So the times of a single measurement are the difference to the previous read.
@@ -3440,10 +4146,7 @@ bool LinuxPerformanceCounters::monitor(perf_hw_id hwId, LinuxPerformanceCounters
     return monitor(PERF_TYPE_HARDWARE, hwId, target);
 }
 
-// overflow is ok, it's checked
-ANKERL_NANOBENCH_NO_SANITIZE("integer", "undefined")
 void LinuxPerformanceCounters::updateResults(uint64_t numIters) {
-    // clear old data
     for (auto& id_value : mIdToTarget) {
         *id_value.second.targetValue = UINT64_C(0);
     }
@@ -3453,15 +4156,15 @@ void LinuxPerformanceCounters::updateResults(uint64_t numIters) {
     }
 
     // mCounters has already been compensated for multiplexing in endMeasure(), and so has mCalibratedOverhead
-    for (uint64_t i = 0; i < mCounters[0]; ++i) {
+    for (uint64_t i = 0; i < numEvents(); ++i) {
         auto idx = perfValueIndex(i);
         auto id = mCounters[idx + 1U];
 
         auto it = mIdToTarget.find(id);
         if (it != mIdToTarget.end()) {
             auto& tgt = it->second;
-            // a correction the target did not ask for is applied as a correction of zero
-            *tgt.targetValue = correctOverhead(mCounters[idx], tgt.correctMeasuringOverhead ? mCalibratedOverhead[idx] : UINT64_C(0),
+            // a loop correction the target did not ask for is applied as a correction of zero
+            *tgt.targetValue = correctOverhead(mCounters[idx], mCalibratedOverhead[idx],
                                                tgt.correctLoopOverhead ? mLoopOverhead[idx] : UINT64_C(0), numIters);
         }
     }
@@ -3512,7 +4215,7 @@ bool LinuxPerformanceCounters::monitor(uint32_t type, uint64_t eventid, Target t
     mIdToTarget.emplace(id, target);
 
     // prepare readformat with the correct size (after the insert)
-    auto size = 3 + 2 * mIdToTarget.size();
+    auto size = perfReadFormatSize(mIdToTarget.size());
     mCounters.resize(size);
     mCalibratedOverhead.resize(size);
     mLoopOverhead.resize(size);
@@ -3526,23 +4229,21 @@ PerformanceCounters::PerformanceCounters()
     , mHas() {
 
     // HW events
-    mHas.cpuCycles = mPc->monitor(PERF_COUNT_HW_REF_CPU_CYCLES, LinuxPerformanceCounters::Target(&mVal.cpuCycles, true, false));
+    mHas.cpuCycles = mPc->monitor(PERF_COUNT_HW_REF_CPU_CYCLES, LinuxPerformanceCounters::Target(&mVal.cpuCycles, false));
     if (!mHas.cpuCycles) {
         // Fallback to cycles counter, reference cycles not available in many systems.
-        mHas.cpuCycles = mPc->monitor(PERF_COUNT_HW_CPU_CYCLES, LinuxPerformanceCounters::Target(&mVal.cpuCycles, true, false));
+        mHas.cpuCycles = mPc->monitor(PERF_COUNT_HW_CPU_CYCLES, LinuxPerformanceCounters::Target(&mVal.cpuCycles, false));
     }
-    mHas.instructions = mPc->monitor(PERF_COUNT_HW_INSTRUCTIONS, LinuxPerformanceCounters::Target(&mVal.instructions, true, true));
+    mHas.instructions = mPc->monitor(PERF_COUNT_HW_INSTRUCTIONS, LinuxPerformanceCounters::Target(&mVal.instructions, true));
     mHas.branchInstructions =
-        mPc->monitor(PERF_COUNT_HW_BRANCH_INSTRUCTIONS, LinuxPerformanceCounters::Target(&mVal.branchInstructions, true, false));
-    mHas.branchMisses = mPc->monitor(PERF_COUNT_HW_BRANCH_MISSES, LinuxPerformanceCounters::Target(&mVal.branchMisses, true, false));
-    // mHas.branchMisses = false;
+        mPc->monitor(PERF_COUNT_HW_BRANCH_INSTRUCTIONS, LinuxPerformanceCounters::Target(&mVal.branchInstructions, false));
+    mHas.branchMisses = mPc->monitor(PERF_COUNT_HW_BRANCH_MISSES, LinuxPerformanceCounters::Target(&mVal.branchMisses, false));
 
     // SW events
-    mHas.pageFaults = mPc->monitor(PERF_COUNT_SW_PAGE_FAULTS, LinuxPerformanceCounters::Target(&mVal.pageFaults, true, false));
+    mHas.pageFaults = mPc->monitor(PERF_COUNT_SW_PAGE_FAULTS, LinuxPerformanceCounters::Target(&mVal.pageFaults, false));
     mHas.contextSwitches =
-        mPc->monitor(PERF_COUNT_SW_CONTEXT_SWITCHES, LinuxPerformanceCounters::Target(&mVal.contextSwitches, true, false));
+        mPc->monitor(PERF_COUNT_SW_CONTEXT_SWITCHES, LinuxPerformanceCounters::Target(&mVal.contextSwitches, false));
 
-    mPc->start();
     mPc->calibrate([] {
         auto before = ankerl::nanobench::Clock::now();
         auto after = ankerl::nanobench::Clock::now();
@@ -3743,7 +4444,8 @@ MarkDownCode::MarkDownCode(std::string const& what) {
 }
 
 std::ostream& MarkDownCode::write(std::ostream& os) const {
-    return os << mWhat;
+    os << mWhat;
+    return os;
 }
 
 std::ostream& operator<<(std::ostream& os, MarkDownCode const& mdCode) {
@@ -3870,32 +4572,37 @@ double bonferroniConfidence(size_t numComparisons) noexcept {
 }
 
 std::pair<size_t, size_t> medianIntervalIndices(size_t n, double confidence) {
-    auto const alphaHalf = (1.0 - confidence) / 2.0;
-    size_t k = 0;
-
-    if (n <= 1024U) {
-        // Exact: walk the binomial tail up from P(X = 0) = 2^-n, each term from the one before it.
-        // 2^-1024 is still a representable double, so nothing underflows into a wrong answer.
-        double p = std::pow(0.5, d(n));
-        double cumulative = 0.0;
-        for (size_t i = 0; i < n; ++i) {
-            if (i > 0U) {
-                p = p * d(n - i + 1U) / d(i);
-            }
-            if (cumulative + p > alphaHalf) {
-                break;
-            }
-            cumulative += p;
-            k = i + 1U;
+    if (!(confidence < 1.0)) {
+        return {1U, 0U};
+    }
+    // Scale the binomial weights to 1 at the mode. Starting at 2^-n would underflow for large samples.
+    // Symmetry lets us count the lower half twice, except for the single central term when n is even.
+    auto const middle = n / 2U;
+    double total = n % 2U == 0U ? 1.0 : 2.0;
+    double weight = 1.0;
+    std::vector<double> weights;
+    for (size_t i = middle; i > 0U; --i) {
+        weight *= d(i) / d(n - i + 1U);
+        if (weight < (std::numeric_limits<double>::min)()) {
+            break;
         }
-    } else {
-        // well past the point where the normal approximation of a binomial is worth arguing about
-        auto const z = 1.959963985;
-        auto const approx = d(n) / 2.0 - z * std::sqrt(d(n)) / 2.0;
-        k = approx <= 0.0 ? 0U : static_cast<size_t>(approx);
+        weights.push_back(weight);
+        total += 2.0 * weight;
     }
 
-    if (0U == k || 2U * k > n) {
+    // Accumulate from the tail so even a small corrected probability keeps its precision.
+    auto const limit = total * (1.0 - confidence) / 2.0;
+    auto k = middle - weights.size();
+    double tail = 0.0;
+    for (auto it = weights.rbegin(); it != weights.rend(); ++it) {
+        tail += *it;
+        if (tail > limit) {
+            break;
+        }
+        ++k;
+    }
+
+    if (0U == k) {
         // no interval at this confidence for this few observations
         return {1U, 0U};
     }
@@ -3916,7 +4623,10 @@ size_t countTiedRounds(std::vector<double> const& logRatios) {
 std::pair<double, double> medianInterval(std::vector<double> values, double confidence) {
     auto const indices = medianIntervalIndices(values.size(), confidence);
     if (indices.first > indices.second) {
-        return {0.0, 0.0};
+        // No finite bounds. In log space this gives a ratio interval of [0, infinity] and asks
+        // for the full round budget if the pilot had too few usable pairs.
+        auto const infinity = std::numeric_limits<double>::infinity();
+        return {-infinity, infinity};
     }
     std::sort(values.begin(), values.end());
     return {values[indices.first], values[indices.second]};
@@ -3962,17 +4672,29 @@ bool CompareResult::isSignificant(size_t idx) const {
     return entry.relativeLow > 1.0 || entry.relativeHigh < 1.0;
 }
 
-size_t CompareResult::fastest() const {
-    size_t best = 0;
-    auto bestMedian = mEntries.empty() ? 0.0 : mEntries[0].result.median(Result::Measure::elapsed);
-    for (size_t i = 1; i < mEntries.size(); ++i) {
-        auto const median = mEntries[i].result.median(Result::Measure::elapsed);
+// The entry with the lowest median, ignoring index `skip` - pass size() to ignore nothing. Returns
+// size() when that leaves no entry at all. The winner and the runner-up are the same question asked
+// twice, and asking it twice is how the two answers come to disagree about ties.
+static size_t fastestExcept(CompareResult const& compareResult, size_t skip) {
+    size_t best = compareResult.size();
+    auto bestMedian = (std::numeric_limits<double>::max)();
+    for (size_t i = 0; i < compareResult.size(); ++i) {
+        if (i == skip) {
+            continue;
+        }
+        auto const median = compareResult[i].result.median(Result::Measure::elapsed);
         if (median < bestMedian) {
             bestMedian = median;
             best = i;
         }
     }
     return best;
+}
+
+size_t CompareResult::fastest() const {
+    auto const best = fastestExcept(*this, mEntries.size());
+    // with no entries there is nothing to pick, and 0 is what this has always answered
+    return best == mEntries.size() ? 0U : best;
 }
 
 // The table half of a comparison: an ordinary benchmark table with the ratio to the baseline and an
@@ -3986,23 +4708,16 @@ static void writeCompareTable(std::ostream& os, CompareResult const& compareResu
         return ss.str();
     };
 
+    // The two extra columns are the comparison itself, so they are not hideable - without them this
+    // is just a table. Everything after them is the same set an ordinary table shows, performance
+    // counters included: a comparison collects them around every epoch either way, so leaving them
+    // out was paying for them and showing nothing.
     auto columnsFor = [&](CompareResult::Entry const& entry, bool isBaseline) {
         std::vector<detail::fmt::MarkDownColumn> columns;
-        auto const median = entry.result.median(Result::Measure::elapsed);
-        // hideColumn() applies here the same as it does to an ordinary table. The two extra columns
-        // are the comparison itself, so they are not hideable - without them this is just a table.
-        auto addColumn = [&](Column column, int width, int precision, std::string title, std::string suffix, double value) {
-            if (detail::isColumnVisible(config, column)) {
-                columns.emplace_back(width, precision, std::move(title), std::move(suffix), value);
-            }
-        };
-        columns.emplace_back(11, 1, "relative", "%", entry.relative * 100.0);
+        columns.push_back(detail::relativeColumn(entry.relative * 100.0));
         columns.emplace_back(22, "95% CI", isBaseline ? std::string() : ratioText(entry.relativeLow, entry.relativeHigh));
-        addColumn(Column::timePerUnit, 22, 2, config.mTimeUnitName + "/" + config.mUnit, "",
-                  median / (config.mTimeUnit.count() * config.mBatch));
-        addColumn(Column::unitPerSecond, 22, 2, config.mUnit + "/s", "", median <= 0.0 ? 0.0 : config.mBatch / median);
-        addColumn(Column::error, 10, 1, "err%", "%", entry.result.medianAbsolutePercentError(Result::Measure::elapsed) * 100.0);
-        addColumn(Column::total, 12, 2, "total", "", entry.result.sumProduct(Result::Measure::iterations, Result::Measure::elapsed));
+        auto const measurements = detail::measurementColumns(entry.result.config(), entry.result);
+        columns.insert(columns.end(), measurements.begin(), measurements.end());
         return columns;
     };
 
@@ -4012,16 +4727,7 @@ static void writeCompareTable(std::ostream& os, CompareResult const& compareResu
     // its rows straight under the comparison's summary with no header of their own.
     detail::streamHeaderHash(os) = 0;
 
-    os << std::endl;
-    auto const header = columnsFor(compareResult[0], true);
-    for (auto const& col : header) {
-        os << col.title();
-    }
-    os << "| " << config.mBenchmarkTitle << std::endl;
-    for (auto const& col : header) {
-        os << col.separator();
-    }
-    os << "|:" << std::string(config.mBenchmarkTitle.size() + 1U, '-') << std::endl;
+    detail::writeTableHeaderLines(os, columnsFor(compareResult[0], true), config.mBenchmarkTitle);
 
     for (size_t i = 0; i < compareResult.size(); ++i) {
         auto const columns = columnsFor(compareResult[i], 0U == i);
@@ -4032,12 +4738,12 @@ static void writeCompareTable(std::ostream& os, CompareResult const& compareResu
     }
 }
 
-// Two alternatives read better as a sentence than as a row to look up.
-// One spelling of the interval, so the table and the two summary shapes cannot drift apart.
+// One spelling of the interval for both summary shapes. The table writes its own, as percentages.
 static void writeCompareInterval(std::ostream& os, double low, double high) {
     os << "95% CI [" << detail::fmt::Number(1, 2, low) << " .. " << detail::fmt::Number(1, 2, high) << "]";
 }
 
+// Two alternatives read better as a sentence than as a row to look up.
 static void writeComparePair(std::ostream& os, CompareResult const& compareResult) {
     auto const baseline = detail::fmt::MarkDownCode(compareResult[0].name);
     auto const& entry = compareResult[1];
@@ -4064,17 +4770,11 @@ static void writeComparePair(std::ostream& os, CompareResult const& compareResul
 // ahead of the *runner-up* it is - and if that interval contains 1, the top two were not separated.
 static void writeCompareWinner(std::ostream& os, CompareResult const& compareResult) {
     auto const best = compareResult.fastest();
-    size_t runnerUp = best;
-    auto runnerUpMedian = std::numeric_limits<double>::infinity();
-    for (size_t i = 0; i < compareResult.size(); ++i) {
-        if (i == best) {
-            continue;
-        }
-        auto const median = compareResult[i].result.median(Result::Measure::elapsed);
-        if (median < runnerUpMedian) {
-            runnerUpMedian = median;
-            runnerUp = i;
-        }
+    auto runnerUp = fastestExcept(compareResult, best);
+    if (runnerUp == compareResult.size()) {
+        // a comparison of one: there is nothing to be ahead of, so it is compared against itself and
+        // the empty interval that comes out reads as "not separated"
+        runnerUp = best;
     }
 
     // The rounds are paired for every alternative, not only against the baseline, so the top two can
@@ -4136,46 +4836,91 @@ uint64_t Bench::compareIterations(std::vector<detail::ErasedOp> const& ops) cons
         return epochIterations();
     }
 
-    // The count that fills a normal epoch, per alternative, and then the smallest of them - so the
-    // slowest alternative does not run an epoch longer than maxEpochTime asked for. Every faster one
-    // then runs a shorter epoch than it could have, which is the price of them sharing a count.
+    // The count that fills a normal epoch, per alternative. The smallest of them belongs to the
+    // slowest alternative - it needs the fewest iterations to fill an epoch - and the largest to the
+    // fastest.
     auto const target = detail::targetRuntimePerEpoch(*this);
-    auto iters = (std::numeric_limits<uint64_t>::max)();
+    auto fewest = (std::numeric_limits<uint64_t>::max)();
+    uint64_t most = 0;
     for (auto const& op : ops) {
-        iters = (std::min)(iters, compareCalibrate(op, target));
+        auto const calibrated = compareCalibrate(op, target);
+        fewest = (std::min)(fewest, calibrated);
+        most = (std::max)(most, calibrated);
     }
-    return iters;
+
+    // Every count above fills the same target, so they are inversely proportional to the
+    // per-iteration times and convert to any other epoch length by scaling: a count that fills
+    // `target` times `wanted / target` is the count that fills `wanted`. Calibration stops at the
+    // first count that reaches the target rather than at the exact one, so the per-iteration time
+    // behind it is if anything underestimated and the scaled counts err upwards.
+    auto const targetSeconds = detail::d(target);
+    if (!(targetSeconds > 0.0)) {
+        // Nothing to scale by. A maxEpochTime of zero gets here, and every alternative then ran
+        // minEpochIterations during calibration, which is what `fewest` holds.
+        return fewest;
+    }
+    auto const scaled = [&](uint64_t iters, Clock::duration wanted) {
+        return detail::u64(detail::d(iters) * (detail::d(wanted) / targetSeconds));
+    };
+
+    // Taking `fewest` is what keeps the slowest alternative inside maxEpochTime, but on its own it
+    // makes every faster alternative run an epoch shorter than asked for by however much faster it
+    // is - a 1ns operation against a 50ns one gets a fiftieth of an epoch. So the count is raised
+    // until the *fastest* alternative clears the epoch this library calls long enough to measure:
+    // the clock's resolution times the multiple, which is where targetRuntimePerEpoch() starts from.
+    // That sits far below minEpochTime wherever the clock is good, so this binds only when the
+    // alternatives are orders of magnitude apart or the clock is coarse.
+    auto const measurable = scaled(most, detail::clockResolution() * clockResolutionMultiple());
+
+    // Raising it stretches the slowest alternative's epoch by the same factor, and maxEpochTime is
+    // the bound on that. A 1ns operation against a 1ms one cannot have both, and epochs a million
+    // times longer than asked for are the worse of the two failures.
+    auto const affordable = scaled(fewest, maxEpochTime());
+
+    return (std::max)(fewest, (std::min)(measurable, affordable));
 }
 
 uint64_t Bench::compareCalibrate(detail::ErasedOp const& op, Clock::duration target) const {
     uint64_t numIters = minEpochIterations();
+    uint64_t reached = 0;
     for (size_t attempt = 0; attempt < 64; ++attempt) {
         Clock::time_point const before = Clock::now();
         op.run(op.op, numIters);
         auto const elapsed = Clock::now() - before;
         if (elapsed >= target) {
-            return numIters;
+            // Measured again at the same count before it is believed. A single reading is one
+            // interruption away from being far too high, and this loop grows in steps of up to 10x -
+            // so one preempted attempt ends the search an order of magnitude early, and every
+            // alternative then runs epochs that much shorter than they were asked to be. That is not
+            // hypothetical: an Alpine leg on a shared two core runner returned 11111 for an operation
+            // whose 11111 iterations take 14us against a 100us target, because one attempt was
+            // interrupted for 86us. Two readings in a row have to cross.
+            if (reached == numIters) {
+                return numIters;
+            }
+            reached = numIters;
+            continue;
         }
+        reached = 0;
 
         // grow towards the target, but never by more than 10x at once - the same shape as the normal
         // upscaling, so a wildly wrong first guess still converges in a few steps
-        auto const elapsedCount = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-        auto const targetCount = std::chrono::duration_cast<std::chrono::nanoseconds>(target).count();
-        auto factor = 10.0;
-        if (elapsedCount > 0) {
-            factor = detail::d(targetCount) / detail::d(elapsedCount);
-        }
+        auto const elapsedSeconds = detail::d(elapsed);
+        auto factor = elapsedSeconds > 0.0 ? detail::d(target) / elapsedSeconds : 10.0;
         factor = (std::min)(10.0, (std::max)(1.5, factor));
         if (numIters > (std::numeric_limits<uint64_t>::max)() / 16U) {
             break;
         }
-        numIters = static_cast<uint64_t>(detail::d(numIters) * factor) + 1U;
+        numIters = detail::u64(detail::d(numIters) * factor) + 1U;
     }
     return numIters;
 }
 
 CompareResult Bench::compareImpl(std::vector<std::string> const& names, std::vector<detail::ErasedOp> const& ops) {
     auto const numOps = ops.size();
+    // The results carry the configuration compare() was called with, even if an op changes the bench
+    // while warmup, calibration or the pilot run it.
+    auto const resultConfig = mConfig;
 
     // A comparison on a machine with frequency scaling on needs these at least as much as a run()
     // does, and a program that only ever calls compare() would otherwise never see them.
@@ -4194,50 +4939,77 @@ CompareResult Bench::compareImpl(std::vector<std::string> const& names, std::vec
     // One count for every alternative - see compareIterations() for why that matters so much.
     auto const iters = compareIterations(ops);
 
-    std::vector<Result> results;
-    results.reserve(numOps);
-    for (auto const& name : names) {
-        Config entryConfig = mConfig;
-        entryConfig.mBenchmarkName = name;
-        results.emplace_back(entryConfig);
-    }
-
     // Every alternative besides the baseline is one more chance to be wrong, so the intervals are
     // widened to keep the whole table at 95% rather than each row separately.
     auto const confidence = detail::bonferroniConfidence(numOps - 1U);
 
-    // Rounds come in blocks of one epoch per alternative, and the count is raised until the interval
-    // is possible at all - with many alternatives the corrected confidence needs more rounds before
-    // any pair of order statistics reaches it.
-    auto numRounds = ((epochs() + numOps - 1U) / numOps) * numOps;
+    // See compareBlockRounds() for why a block is more than one Latin square.
+    auto const blockRounds = detail::compareBlockRounds(numOps);
+
+    // Rounds come in whole blocks, and the count is raised until the interval is possible at all -
+    // with many alternatives the corrected confidence needs more rounds before any pair of order
+    // statistics reaches it.
+    auto numRounds = ((epochs() + blockRounds - 1U) / blockRounds) * blockRounds;
     while (true) {
         auto const indices = detail::medianIntervalIndices(numRounds, confidence);
         if (indices.first <= indices.second) {
             break;
         }
-        numRounds += numOps;
+        numRounds += blockRounds;
     }
 
-    Rng orderRng;
-    std::vector<uint32_t> order(numOps);
-    for (size_t i = 0; i < numOps; ++i) {
-        order[i] = static_cast<uint32_t>(i);
+    auto runRounds = [&](size_t rounds) {
+        std::vector<Result> into;
+        into.reserve(numOps);
+        for (auto const& name : names) {
+            Config entryConfig = resultConfig;
+            entryConfig.mBenchmarkName = name;
+            into.emplace_back(std::move(entryConfig));
+        }
+
+        Rng orderRng;
+        std::vector<uint32_t> order(numOps);
+        for (size_t i = 0; i < numOps; ++i) {
+            order[i] = static_cast<uint32_t>(i);
+        }
+        for (size_t round = 0; round < rounds; ++round) {
+            auto const roundInBlock = round % blockRounds;
+            if (0 == roundInBlock) {
+                // A fresh random permutation per block, then rotated one step per round: every
+                // alternative occupies every position exactly once per square. For two alternatives
+                // this produces exactly ABBA or BAAB.
+                orderRng.shuffle(order);
+            }
+            for (size_t slot = 0; slot < numOps; ++slot) {
+                auto const which = order[detail::compareOrderIndex(numOps, roundInBlock, slot)];
+                compareEpoch(ops[which], iters, into[which]);
+            }
+        }
+        return into;
+    };
+
+    if (targetIntervalWidth() > 0.0) {
+        // A pilot, whose only job is to say how many rounds the target needs. Its measurements are
+        // then dropped: choosing the count from the same data that the interval is computed from is
+        // the optional-stopping mistake, and it makes an interval that covers less often than it
+        // claims. See targetIntervalWidth() for the argument.
+        auto const pilot = runRounds(numRounds);
+
+        // The widest interval over the alternatives, so that every row reaches the target, not just
+        // the luckiest one.
+        auto widest = 0.0;
+        for (size_t i = 1; i < numOps; ++i) {
+            auto const logRatios = detail::pairedLogRatios(pilot[0], pilot[i]);
+            auto const interval = detail::medianInterval(logRatios, confidence);
+            auto const width = interval.second - interval.first;
+            if (width > widest) {
+                widest = width;
+            }
+        }
+        numRounds = detail::roundsForTargetWidth(numRounds, widest, targetIntervalWidth(), blockRounds, maxEpochs());
     }
 
-    for (size_t round = 0; round < numRounds; ++round) {
-        auto const positionInBlock = round % numOps;
-        if (0 == positionInBlock) {
-            // A fresh random permutation per block, then rotated one step per round: every
-            // alternative occupies every position exactly once over the block, so their mean
-            // positions are equal and a drift that is linear over the block cancels. For two
-            // alternatives this produces exactly ABBA or BAAB.
-            orderRng.shuffle(order);
-        }
-        for (size_t slot = 0; slot < numOps; ++slot) {
-            auto const which = order[(slot + positionInBlock) % numOps];
-            compareEpoch(ops[which], iters, results[which]);
-        }
-    }
+    auto results = runRounds(numRounds);
 
     std::vector<CompareResult::Entry> entries;
     entries.reserve(numOps);
@@ -4272,26 +5044,27 @@ void Bench::compareEpoch(detail::ErasedOp const& op, uint64_t numIters, Result& 
     result.add(after - before, numIters, pc);
 }
 
+std::vector<double> const& Result::measurements(Measure m) const {
+    return mNameToMeasurements.at(detail::u(m));
+}
+
 double Result::median(Measure m) const {
-    // create a copy so we can sort
-    auto data = mNameToMeasurements.at(detail::u(m));
-    return calcMedian(data);
+    return detail::medianOf(measurements(m));
 }
 
 double Result::average(Measure m) const {
     using detail::d;
-    auto const& data = mNameToMeasurements.at(detail::u(m));
+    auto const& data = measurements(m);
     if (data.empty()) {
         return 0.0;
     }
 
-    // create a copy so we can sort
     return sum(m) / d(data.size());
 }
 
 double Result::medianAbsolutePercentError(Measure m) const {
     // create copy
-    auto data = mNameToMeasurements.at(detail::u(m));
+    auto data = measurements(m);
 
     // calculates MdAPE which is the median of percentage error
     // see https://support.numxl.com/hc/en-us/articles/115001223503-MdAPE-Median-Absolute-Percentage-Error
@@ -4317,13 +5090,13 @@ double Result::medianAbsolutePercentError(Measure m) const {
 }
 
 double Result::sum(Measure m) const noexcept {
-    auto const& data = mNameToMeasurements.at(detail::u(m));
+    auto const& data = measurements(m);
     return std::accumulate(data.begin(), data.end(), 0.0);
 }
 
 double Result::sumProduct(Measure m1, Measure m2) const noexcept {
-    auto const& data1 = mNameToMeasurements.at(detail::u(m1));
-    auto const& data2 = mNameToMeasurements.at(detail::u(m2));
+    auto const& data1 = measurements(m1);
+    auto const& data2 = measurements(m2);
 
     if (data1.size() != data2.size()) {
         return 0.0;
@@ -4337,12 +5110,11 @@ double Result::sumProduct(Measure m1, Measure m2) const noexcept {
 }
 
 bool Result::has(Measure m) const noexcept {
-    return !mNameToMeasurements.at(detail::u(m)).empty();
+    return !measurements(m).empty();
 }
 
 double Result::get(size_t idx, Measure m) const {
-    auto const& data = mNameToMeasurements.at(detail::u(m));
-    return data.at(idx);
+    return measurements(m).at(idx);
 }
 
 bool Result::empty() const noexcept {
@@ -4350,12 +5122,11 @@ bool Result::empty() const noexcept {
 }
 
 size_t Result::size() const noexcept {
-    auto const& data = mNameToMeasurements.at(detail::u(Measure::elapsed));
-    return data.size();
+    return measurements(Measure::elapsed).size();
 }
 
 double Result::minimum(Measure m) const noexcept {
-    auto const& data = mNameToMeasurements.at(detail::u(m));
+    auto const& data = measurements(m);
     if (data.empty()) {
         return 0.0;
     }
@@ -4365,7 +5136,7 @@ double Result::minimum(Measure m) const noexcept {
 }
 
 double Result::maximum(Measure m) const noexcept {
-    auto const& data = mNameToMeasurements.at(detail::u(m));
+    auto const& data = measurements(m);
     if (data.empty()) {
         return 0.0;
     }
@@ -4414,6 +5185,7 @@ Result::Measure Result::fromString(std::string const& str) {
 // Configuration of a microbenchmark.
 Bench::Bench() {
     mConfig.mOut = &std::cout;
+    detail::applyEnvConfig(*this);
 }
 
 Bench::Bench(Bench&&) noexcept = default;
@@ -4524,14 +5296,12 @@ std::chrono::duration<double> const& Bench::timeUnit() const noexcept {
     return mConfig.mTimeUnit;
 }
 
-// If benchmarkTitle differs from currently set title, the stored results will be cleared.
 Bench& Bench::title(const char* benchmarkTitle) {
-    if (benchmarkTitle != mConfig.mBenchmarkTitle) {
-        mResults.clear();
-    }
-    mConfig.mBenchmarkTitle = benchmarkTitle;
-    return *this;
+    return title(std::string(benchmarkTitle));
 }
+
+// If benchmarkTitle differs from currently set title, the stored results will be cleared. One body
+// for both overloads, so that rule cannot come to mean two things.
 Bench& Bench::title(std::string const& benchmarkTitle) {
     if (benchmarkTitle != mConfig.mBenchmarkTitle) {
         mResults.clear();
@@ -4582,11 +5352,29 @@ Bench& Bench::clearContext() {
 
 // Number of epochs to evaluate. The reported result will be the median of evaluation of each epoch.
 Bench& Bench::epochs(size_t numEpochs) noexcept {
-    mConfig.mNumEpochs = numEpochs;
+    // A run ends when its result count *equals* epochs(), and the first measurement already makes it 1,
+    // so zero would never end at all - with an exact epochIterations(), or under setup(), it hung.
+    mConfig.mNumEpochs = (numEpochs == 0) ? 1 : numEpochs;
     return *this;
 }
 size_t Bench::epochs() const noexcept {
     return mConfig.mNumEpochs;
+}
+
+Bench& Bench::targetIntervalWidth(double width) noexcept {
+    mConfig.mTargetIntervalWidth = width;
+    return *this;
+}
+double Bench::targetIntervalWidth() const noexcept {
+    return mConfig.mTargetIntervalWidth;
+}
+
+Bench& Bench::maxEpochs(size_t numEpochs) noexcept {
+    mConfig.mMaxEpochs = numEpochs;
+    return *this;
+}
+size_t Bench::maxEpochs() const noexcept {
+    return mConfig.mMaxEpochs;
 }
 
 // Desired evaluation time is a multiple of clock resolution. Default is to be 1000 times above this measurement precision.
@@ -4642,6 +5430,10 @@ uint64_t Bench::warmup() const noexcept {
 
 Bench& Bench::config(Config const& benchmarkConfig) {
     mConfig = benchmarkConfig;
+    // Through the setters again for the values they normalize, so a zero cannot get in this way either. A setter
+    // that starts normalizing its value belongs here too.
+    epochs(mConfig.mNumEpochs);
+    minEpochIterations(mConfig.mMinEpochIterations);
     return *this;
 }
 Config const& Bench::config() const noexcept {
@@ -4817,12 +5609,17 @@ double BigO::normalizedRootMeanSquare() const noexcept {
 }
 
 bool BigO::operator<(BigO const& other) const noexcept {
+    // An overflowing model can have a NaN error. Mixing name order and error order would make the comparison cyclic.
+    if (std::isnan(mNormalizedRootMeanSquare) != std::isnan(other.mNormalizedRootMeanSquare)) {
+        return std::isnan(other.mNormalizedRootMeanSquare);
+    }
     return (mNormalizedRootMeanSquare < other.mNormalizedRootMeanSquare) ||
            (!(mNormalizedRootMeanSquare > other.mNormalizedRootMeanSquare) && mName < other.mName);
 }
 
 std::ostream& operator<<(std::ostream& os, BigO const& bigO) {
-    return os << bigO.constant() << " * " << bigO.name() << ", rms=" << bigO.normalizedRootMeanSquare();
+    os << bigO.constant() << " * " << bigO.name() << ", rms=" << bigO.normalizedRootMeanSquare();
+    return os;
 }
 
 std::ostream& operator<<(std::ostream& os, std::vector<ankerl::nanobench::BigO> const& bigOs) {
@@ -4841,4 +5638,8 @@ std::ostream& operator<<(std::ostream& os, std::vector<ankerl::nanobench::BigO> 
 } // namespace ankerl
 
 #endif // ANKERL_NANOBENCH_IMPLEMENT
+
+#if ANKERL_NANOBENCH(HAS_LIFETIME_INVALIDATION)
+#    pragma clang diagnostic pop
+#endif
 #endif // ANKERL_NANOBENCH_H_INCLUDED
